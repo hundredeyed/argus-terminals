@@ -423,12 +423,19 @@ test('pictures go with a prompt to an agent that takes them; the entry keeps the
     images: [{ mimeType: 'image/jpeg', bytes: 70 }],
   })
 
-  // Rebuilt from the files, as after a server restart: the same entries, and it still takes pictures.
+  // The prompt's picture is not in its entry; agent.image gives it, by the entry's index.
+  assert.ok(!JSON.stringify(await entriesOf(manager, id)).includes(png))
+  assert.deepEqual(await manager.image(id, 0, 0), { mimeType: 'image/png', data: png })
+  assert.deepEqual(await manager.image(id, 3, 0), { mimeType: 'image/jpeg', data: png })
+  await assert.rejects(manager.image(id, 3, 1), { code: 'TERMINALS_IMAGE_NOT_FOUND' })
+
+  // Rebuilt from the files, as after a server restart: the same entries and pictures, and it still takes pictures.
   const again = agents()
   await again.recover()
   const { agent, entries } = await again.get(id)
   assert.equal(agent.images, true)
   assert.deepEqual(entries.slice(0, 3), expected)
+  assert.deepEqual(await again.image(id, 3, 0), { mimeType: 'image/jpeg', data: png })
 })
 
 test('files go with a prompt as embedded resources; the entry keeps their name, type and size', async () => {

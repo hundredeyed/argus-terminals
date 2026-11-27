@@ -101,8 +101,8 @@ export interface AgentsApi {
   get(id: string, from?: number): Promise<{ agent: AgentView; entries: Entry[] }>
   // Calls listener for every change (as the agent.events WebSocket sends them). Answers the function that removes it.
   subscribe(listener: (event: AgentEvent) => void): () => void
-  // A picture a tool call gave, as agent.image gives it: the n-th of the entry at index, its bytes in base64; rejects
-  // (statusCode 404) for an agent or a picture that is not there.
+  // A picture of a prompt or of a tool call, as agent.image gives it: the n-th of the entry at index, its bytes in
+  // base64; rejects (statusCode 404) for an agent or a picture that is not there.
   image(id: string, index: number, n?: number): Promise<PromptImage>
   // Resolves when the agents herdr-core keeps have been found again (after the last connect): list() is whole then.
   found(): Promise<void>

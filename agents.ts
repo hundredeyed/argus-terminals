@@ -138,11 +138,13 @@ interface FileInfo {
  */
 export type PromptFile = { uri: string; mimeType: string } & ({ text: string } | { data: string })
 
-// A prompt as sent: its words and the pictures and files with them.
+// A prompt as sent: its words and the pictures and files with them, and the pictures' bytes (kept for agent.image,
+// never in the entry).
 interface Prompt {
   text: string
   images: ImageInfo[]
   files: FileInfo[]
+  pictures: PromptImage[]
 }
 
 /** One line of the conversation, as a client shows it. */
@@ -275,7 +277,8 @@ class Agent {
   readonly #answered = new Set<string>()
   readonly #waiters = new Map<string, Waiter>()
   readonly #tools = new Map<string, number>()
-  // The pictures tool calls gave, by the entry's index: kept out of the entries, which go out with every event.
+  // The pictures of prompts and those tool calls gave, by the entry's index: kept out of the entries, which go out
+  // with every event.
   readonly #images = new Map<number, PromptImage[]>()
   // The last entry of the agent ('') and of each subagent (by its Agent call): where their next words go.
   readonly #lastOf = new Map<string, number>()
@@ -670,6 +673,13 @@ class Agent {
     const prompt = this.#prompts[this.#placed]
     if (prompt === undefined) return
     this.#placed += 1
+    this.#pushPrompt(prompt)
+  }
+
+  // A prompt's entry; its pictures are kept for agent.image under the entry's index, as a tool call's are, before
+  // the entry goes out.
+  #pushPrompt(prompt: Prompt): void {
+    if (prompt.pictures.length > 0) this.#images.set(this.entries.length, prompt.pictures)
     this.#push(userEntry(prompt))
   }
 
@@ -717,7 +727,7 @@ class Agent {
         const before = order.slice(0, at).filter((key) => this.#requests.get(key)?.method === 'session/prompt').length
         if (before > this.#turns) {
           for (; this.#placed < before; this.#placed += 1)
-            this.#push(userEntry(this.#prompts[this.#placed] ?? { text: '', images: [], files: [] }))
+            this.#pushPrompt(this.#prompts[this.#placed] ?? { text: '', images: [], files: [], pictures: [] })
           this.#turns = before
           this.#push({ kind: 'turn', stopReason: 'interrupted' })
         }
@@ -752,7 +762,7 @@ class Agent {
       }
       case STEERING: {
         // Taken into the running turn: the words show from here on.
-        if (isJson(result) && result.outcome === 'injected') this.#push(userEntry(promptOf(sent.params)))
+        if (isJson(result) && result.outcome === 'injected') this.#pushPrompt(promptOf(sent.params))
         break
       }
       case 'session/prompt': {
@@ -816,7 +826,7 @@ class Agent {
     }
   }
 
-  /** A picture a tool call gave: the n-th of the entry at index. */
+  /** A picture of a prompt or one a tool call gave: the n-th of the entry at index. */
   image(index: number, n: number): PromptImage | undefined {
     return this.#images.get(index)?.[n]
   }
@@ -980,7 +990,8 @@ function chunkText(content: unknown): string {
   return `[${text(content.type) ?? 'content'}]`
 }
 
-// A prompt's words (its text blocks), its pictures (image blocks) and files (embedded resources), by type and size.
+// A prompt's words (its text blocks), its pictures (image blocks) and files (embedded resources), by type and size;
+// the pictures' bytes too.
 function promptOf(params: unknown): Prompt {
   const blocks = isJson(params) && Array.isArray(params.prompt) ? params.prompt.filter(isJson) : []
   return {
@@ -995,6 +1006,9 @@ function promptOf(params: unknown): Prompt {
     ),
     files: blocks.flatMap((block) =>
       block.type === 'resource' && isJson(block.resource) ? [fileOf(block.resource)] : [],
+    ),
+    pictures: blocks.flatMap((block) =>
+      block.type === 'image' ? [{ mimeType: text(block.mimeType) ?? 'image', data: text(block.data) ?? '' }] : [],
     ),
   }
 }
@@ -1187,7 +1201,7 @@ export class Agents {
     return { agent: agent.view(), entries: agent.entries.slice(from) }
   }
 
-  /** A picture a tool call gave (the entry's images say which there are): its type and its bytes in base64. */
+  /** A picture of a prompt or of a tool call (the entry's images say which there are): its type and bytes in base64. */
   async image(id: string, index: number, n: number): Promise<PromptImage> {
     const agent = this.#find(id)
     await agent.load()

@@ -245,7 +245,7 @@ curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/
 A prompt may hold pictures (a screenshot): `images`, each `{mimeType, data}` (png, jpeg, gif or webp, the bytes in
 base64, up to 10), with or without `text`. Only an agent whose `images` is true takes them (it said so
 in ACP `promptCapabilities.image`); the others refuse them with 400 `TERMINALS_AGENT_NO_IMAGES`. The prompt's entry keeps
-each picture's `mimeType` and `bytes`, not the picture.
+each picture's `mimeType` and `bytes`, not the picture; `agent.image` gives the picture (below).
 
 Files go the same way, embedded in the prompt (ACP embedded resources): `files`, each `{uri, mimeType}` and the contents
 as `text` (a text file) or `data` (any other, in base64), up to 10. `uri` says where the file came from
@@ -263,7 +263,8 @@ has `name`, the tool's own name as the adapter gives it (`Bash`, `Edit`, `Agent`
 A picture a tool call gives (a screenshot the agent read) is kept out of the call's entry, which goes out with every
 event: the entry's `images` names each one's `mimeType` and `bytes`, its `content` holds the same in place of the
 data, and `agent.image` (`{"agent":"a1b2c3d4","index":12,"image":0}`) gives one, `{mimeType, data}` with the bytes in
-base64; 404 `TERMINALS_IMAGE_NOT_FOUND` when the entry has no such picture.
+base64; 404 `TERMINALS_IMAGE_NOT_FOUND` when the entry has no such picture. The pictures of a prompt are given the same
+way, by the index of the prompt's entry.
 
 A prompt sent while a turn is on goes into that turn when the agent's `steering` is true (Claude's adapter: the
 `_session/steering` extension, as Claude Code takes what is typed while it works): the agent reads it between its
@@ -573,7 +574,7 @@ agents: {
 The ACP agents, for a module that keeps or shows their conversations (the journal records them): `list()` and `get()`
 are what `agent.list` and `agent.get` answer (`get` rejects with `statusCode` 404 for an agent that is not there),
 `subscribe()` gives every change as the `agent.events` WebSocket sends it and returns the function that removes the
-listener, `image()` is what `agent.image` answers (the `n`-th picture, from 0, of the tool call at entry `index`, its
+listener, `image()` is what `agent.image` answers (the `n`-th picture, from 0, of the prompt or tool call at entry `index`, its
 bytes in base64; it rejects with `statusCode` 404 for an agent or a picture that is not there), and `found()` resolves when the agents herdr-core keeps have been found again after the last connect, so
 that `list()` is whole.
 

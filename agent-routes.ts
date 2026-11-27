@@ -342,7 +342,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     {
       schema: {
         description:
-          'An agent and its conversation, from entry `from` on: {kind:"user"|"agent"|"thought", text}, {kind:"tool", id, title, name, tool, status, content, locations, input, images} and {kind:"turn", stopReason} at the end of each turn. A tool call\'s pictures are named in images ({mimeType, bytes} each) and fetched with agent.image. A subagent\'s words and calls carry parent: the id of the Agent call that started it (whose entry has subagent: its kind).',
+          'An agent and its conversation, from entry `from` on: {kind:"user"|"agent"|"thought", text}, {kind:"tool", id, title, name, tool, status, content, locations, input, images} and {kind:"turn", stopReason} at the end of each turn. A prompt\'s and a tool call\'s pictures are named in images ({mimeType, bytes} each) and fetched with agent.image. A subagent\'s words and calls carry parent: the id of the Agent call that started it (whose entry has subagent: its kind).',
         body: Type.Object(
           { agent: AgentId, from: Type.Optional(Type.Integer({ minimum: 0, maximum: 10_000_000 })) },
           { additionalProperties: false, examples: [{ agent: 'a1b2c3d4' }] },
@@ -364,7 +364,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     {
       schema: {
         description:
-          "Send a prompt: words, pictures (images, for an agent whose images is true), files (embedded resources, for an agent whose files is true), or any of them together; answers at once, while the turn runs. The answer comes over agent.events, or agent.get, and the turn's end as an entry {kind:\"turn\"}. The entry of the prompt keeps the pictures' and files' type and size, not their contents. While a turn is on, an agent whose steering is true takes the prompt into that turn (it reads it between its steps, and the prompt's entry comes once it has); the others refuse it (409).",
+          "Send a prompt: words, pictures (images, for an agent whose images is true), files (embedded resources, for an agent whose files is true), or any of them together; answers at once, while the turn runs. The answer comes over agent.events, or agent.get, and the turn's end as an entry {kind:\"turn\"}. The entry of the prompt keeps the pictures' and files' type and size, not their contents; agent.image gives a picture. While a turn is on, an agent whose steering is true takes the prompt into that turn (it reads it between its steps, and the prompt's entry comes once it has); the others refuse it (409).",
         body: Type.Object(
           {
             agent: AgentId,
@@ -541,7 +541,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     {
       schema: {
         description:
-          "A picture a tool call gave (a screenshot the agent read): the entry's images say how many it has, with their type and size; this gives one, its bytes in base64. The pictures are not in the entries themselves, which go out with every event.",
+          "A picture of a prompt, or one a tool call gave (a screenshot the agent read): the entry's images say how many it has, with their type and size; this gives one, its bytes in base64. The pictures are not in the entries themselves, which go out with every event.",
         body: Type.Object(
           {
             agent: AgentId,
