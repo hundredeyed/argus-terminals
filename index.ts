@@ -32,7 +32,7 @@ export const settings = Type.Object(
         minLength: 1,
         maxLength: 1000,
         description:
-          "herdr-core's socket. Without it: HC_SOCKET, else <XDG_RUNTIME_DIR>/herdr-core/<session>.sock, else ~/.local/state/herdr-core/<session>/<session>.sock, as hc finds it.",
+          "herdr-core's socket. Without it: HC_SOCKET, else <XDG_RUNTIME_DIR>/herdr-core/<session>.sock (/run/user/<uid> when XDG_RUNTIME_DIR is unset and that folder exists), else <XDG_STATE_HOME>/herdr-core/<session>/<session>.sock (~/.local/state when XDG_STATE_HOME is unset), as hc finds it.",
         examples: ['/home/me/.local/state/herdr-core/default/default.sock'],
       }),
     ),

@@ -1154,7 +1154,7 @@ export class Agents {
     }
   }
 
-  /** Entries of every agent's conversation that hold `query` (any case), newest agent first, latest entry first. */
+  /** Entries of every agent's conversation that hold `query` (any case), the most recently updated agent first, latest entry first. */
   async search(query: string, limit = 100): Promise<SearchHit[]> {
     const needle = query.toLowerCase()
     const hits: SearchHit[] = []

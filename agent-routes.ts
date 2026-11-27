@@ -304,7 +304,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     {
       schema: {
         description:
-          "Search every agent's conversation, finished agents included: the entries (prompts, answers, thoughts, tool titles) that hold query, in any case, newest agent and latest entry first. Each match gives the agent, the entry's index (for agent.get with from) and the words around it.",
+          "Search every agent's conversation, finished agents included: the entries (prompts, answers, thoughts, tool titles) that hold query, in any case, the most recently updated agent first and its latest entry first. Each match gives the agent, the entry's index (for agent.get with from) and the words around it.",
         body: Type.Object(
           {
             query: Type.String({ minLength: 1, maxLength: 200 }),
@@ -602,7 +602,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     {
       schema: {
         description:
-          'Start a finished agent again, in a new terminal with the same files, and load its session (session/load): the conversation goes on where it stopped.',
+          'Start a finished agent again, in a new terminal with the same files (the old terminal is removed), and load its session (session/load): the conversation goes on where it stopped.',
         body: Type.Object({ agent: AgentId }, { additionalProperties: false, examples: [{ agent: 'a1b2c3d4' }] }),
         response: { 200: Agent, ...errors },
       },
@@ -659,7 +659,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
       websocket: true,
       schema: {
         description:
-          'The agents as they change, a WebSocket of JSON text: first {"agents":[...]}, then {"type":"agent", agent} when an agent changes (state, busy, pending permissions, title, mode, usage, plan), {"type":"entry", agent, index, entry} for a new or changed entry of a conversation, {"type":"append", agent, index, text} for more text of the entry at index, and {"type":"removed", agent}. With agent=, only that agent.',
+          'The agents as they change, a WebSocket of JSON text: first {"agents":[...]}, then {"type":"agent", agent} when an agent changes (state, busy, pending permissions, title, mode, options, commands, subagents, usage, plan), {"type":"entry", agent, index, entry} for a new or changed entry of a conversation, {"type":"append", agent, index, text} for more text of the entry at index, and {"type":"removed", agent}. With agent=, only that agent.',
         querystring: Type.Object(
           { agent: Type.Optional(AgentId) },
           { additionalProperties: false, examples: [{ agent: 'a1b2c3d4' }] },

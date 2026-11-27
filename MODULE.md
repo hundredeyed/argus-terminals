@@ -53,14 +53,14 @@ once per call and parse its output, or implement the socket protocol, the framin
   `~/.local/state/argus-agents/<id>/in.jsonl` (what was sent to it) and `out.jsonl` (what it wrote), with its stderr
   in `err.log`. The module types into the terminal through an attach and reads the agent's messages from `out.jsonl`;
   everything it knows about an agent is rebuilt from the two files, so a restart of the Argus server loses nothing.
-  The terminal carries the labels `argus.agent` (the agent's id), `argus.kind` and `argus.dir`, by which the module
-  finds its agents again when herdr-core connects.
+  The terminal carries the labels `argus.agent` (the agent's id), `argus.kind`, `argus.dir` and `argus.name` (the
+  agent's name), by which the module finds its agents again, and their names, when herdr-core connects.
 - **Session, turn, entry.** An agent has one ACP session (`sessionId`). A **turn** starts with `agent.prompt` and ends
   when the agent answers it (`stopReason`: `end_turn`, `cancelled`, `max_tokens`, `refusal`, ...); one turn at a time.
   The conversation is a list of **entries**: `{kind:"user"|"agent"|"thought", text}`, `{kind:"tool", id, title, tool,
   status, content, locations, input}` (status `pending`, `in_progress`, `completed`, `failed`; content as ACP gives it:
   text, diffs, terminals) and `{kind:"turn", stopReason}`; a turn cut short by the agent's end is marked
-  `interrupted`. A **permission** is a question the agent asks before a tool runs, with options (kinds `allow_once`,
+  `interrupted` once the agent is resumed. A **permission** is a question the agent asks before a tool runs, with options (kinds `allow_once`,
   `allow_always`, `reject_once`, `reject_always`); it waits in `pending` until `agent.permission` answers it. A
   **mode** (one of the agent's `modes`) sets how much it may do without asking.
 
@@ -188,8 +188,8 @@ curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: appl
 ### An ACP agent: a conversation instead of a screen
 
 Start one (`kind` is an adapter of the settings; `on` a machine, for one elsewhere; `instructions`, text added to the
-agent's own system prompt, kept for the session and sent again when it is resumed). The answer comes once its session
-is open:
+agent's own system prompt, kept for the session and sent again when it is resumed; `prompt`, sent as the first prompt
+once the session is open). The answer comes once its session is open:
 
 ```sh
 curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/json' \
@@ -199,13 +199,17 @@ curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/
 
 ```json
 { "agent": { "id": "a1b2c3d4", "name": "reviewer", "kind": "claude", "cwd": "/home/me/app", "terminal": "t9",
-  "state": "live", "busy": false, "sessionId": "f5f1a932-8123-4a3b-9e32-b9703843d1c5", "mode": "default",
+  "state": "live", "busy": false, "images": true, "files": true, "steering": true,
+  "sessionId": "f5f1a932-8123-4a3b-9e32-b9703843d1c5", "mode": "default",
   "modes": [{ "id": "default", "name": "Default" }, { "id": "acceptEdits", "name": "Accept Edits" }],
-  "commands": [], "pending": [], "entries": 0, "updated": 1795500000000 } }
+  "options": [{ "id": "effort", "name": "Effort", "type": "select", "currentValue": "high",
+    "options": [{ "value": "low", "name": "Low" }, { "value": "high", "name": "High" }] }],
+  "commands": [], "subagents": [], "pending": [], "entries": 0, "updated": 1795500000000 } }
 ```
 
-Send a prompt; the answer is at once, while the turn runs (`busy: true`). A second prompt during a turn is refused
-(409 `TERMINALS_AGENT_BUSY`):
+Send a prompt; the answer is at once, while the turn runs (`busy: true`). A second prompt during a turn is taken into
+that turn when the agent's `steering` is true (Claude's is), and refused with 409 `TERMINALS_AGENT_BUSY` otherwise
+(see below):
 
 ```sh
 curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/json' \
@@ -216,12 +220,12 @@ curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/
 Follow it on `ws://127.0.0.1:7700/api/terminals/agent.events` (the token as a header or as the subprotocol
 `argus-token.<token>`, as for the attach), `?agent=a1b2c3d4` for one agent. First `{"agents":[...]}`, then:
 
-| message                                    | when                                                                            |
-| ------------------------------------------ | ------------------------------------------------------------------------------- |
-| `{"type":"entry","agent","index","entry"}` | an entry is new or changed (a tool call's status, its diff)                     |
-| `{"type":"append","agent","index","text"}` | more text for the entry at `index` (the answer as it is written)                |
-| `{"type":"agent","agent":{...}}`           | the agent changed: `state`, `busy`, `pending`, `title`, `mode`, `plan`, `usage` |
-| `{"type":"removed","agent"}`               | `agent.rm` forgot it                                                            |
+| message                                    | when                                                                                                                |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `{"type":"entry","agent","index","entry"}` | an entry is new or changed (a tool call's status, its diff)                                                         |
+| `{"type":"append","agent","index","text"}` | more text for the entry at `index` (the answer as it is written)                                                    |
+| `{"type":"agent","agent":{...}}`           | the agent changed: `state`, `busy`, `pending`, `title`, `mode`, `options`, `commands`, `subagents`, `plan`, `usage` |
+| `{"type":"removed","agent"}`               | `agent.rm` forgot it                                                                                                |
 
 Or read it, from entry `from` on, with `agent.get`:
 
@@ -252,7 +256,7 @@ as `text` (a text file) or `data` (any other, in base64), up to 10. `uri` says w
 (`file:///Users/me/notes.md`); its last part names it. Only an agent whose `files` is true takes them (ACP
 `promptCapabilities.embeddedContext`); the others refuse them with 400 `TERMINALS_AGENT_NO_FILES`. What the model sees
 is the adapter's choice: Claude's puts text into the context and sends a pdf as a document and a picture as one, and
-skips other types. The entry keeps each file's `name`, `mimeType` and `bytes`. A prompt's body may be 32 MB.
+skips other types. The entry keeps each file's `name`, `mimeType` and `bytes`. A prompt's body (`agent.prompt`) may be 32 MiB.
 
 Subagents (Claude's Agent and Task tools) run inside the agent's session. The Agent call's entry has `subagent`, the
 kind it started (`Explore`, `Plan`, `general-purpose`), and `title`, what it was asked; the subagent's own calls and
@@ -277,8 +281,8 @@ type, currentValue, options}`; `agent.option` sets one (`{"agent":"a1b2c3d4","op
 and `options` in `agent.start` sets them once the session is open. `commands` are the agent's slash commands as it
 announces them a moment after it starts (ACP `available_commands_update`), each `{name, description, hint?}`, `hint`
 saying what goes after the name; a prompt starting with `/name` runs one. `agent.kill` ends the
-agent's program; `agent.resume` starts it again in a new terminal, with the same files, and loads its session, so the
-conversation goes on (the turn that was cut short is marked `interrupted`); `agent.rename`
+agent's program; `agent.resume` starts it again in a new terminal, with the same files, removes the old terminal, and loads its
+session, so the conversation goes on (the turn that was cut short is marked `interrupted`); `agent.rename`
 (`{"agent":"a1b2c3d4","name":"billing migration"}`) gives an agent, live or finished, another name, kept as the
 `argus.name` label of its terminal so a restart finds it (herdr-core cannot rename a terminal); `agent.rm` forgets a finished one (its
 files stay on its machine). `agent.list` gives every agent and the kinds there are. `agent.search` (`{"query":"migration"}`) finds the
@@ -456,7 +460,7 @@ are not checked here. After a `missed` snapshot, ignore events whose `seq` is no
 Name `terminals` in the module's `package.json`:
 
 ```json
-{ "argus": { "name": "dispatcher", "core": "^0.2.0", "needs": { "modules": { "terminals": "^0.1.0" } } } }
+{ "argus": { "name": "dispatcher", "core": "^0.2.0", "needs": { "modules": { "terminals": "^0.2.0" } } } }
 ```
 
 Then call it through `app.modules`:
@@ -583,14 +587,30 @@ that `list()` is whole.
 Other modules subscribe with `events(filter)` and stop with `close()` on what it returns; clients use the
 `events.subscribe` WebSocket and stop by closing it. Both are shown in Examples. Each notification is herdr-core's own,
 passed on unchanged: `{ "jsonrpc": "2.0", "method": "event" | "heartbeat" | "missed", "params": { ... } }`. Its own
-calls are told to listeners of `onCall()` (see the API above); it adds no other events. The connection to herdr-core coming and going shows only in the log (`herdr-core
-connected`, `herdr-core lost; reconnecting`) and in `connected()`.
+calls are told to listeners of `onCall()` (see the API above).
+
+The ACP agents' changes are the module's own events. A module subscribes with `agents.subscribe(listener)`, which
+returns the function that removes the listener; a client opens the `agent.events` WebSocket (shown in Examples) and
+stops by closing it. Both get the same events, as `AgentEvent`:
+
+```ts
+type AgentEvent =
+  | { type: 'agent'; agent: AgentView } // the agent changed (state, busy, pending, title, mode, options, ...)
+  | { type: 'entry'; agent: string; index: number; entry: Entry } // an entry is new or changed
+  | { type: 'append'; agent: string; index: number; text: string } // more text for the entry at index
+  | { type: 'removed'; agent: string } // agent.rm forgot it
+```
+
+Listeners are called in turn, as the change happens; one that throws is logged as `a listener of agent events failed`
+and changes nothing for the others. It adds no other events. The connection to herdr-core coming and going shows only
+in the log (`herdr-core connected`, `herdr-core lost; reconnecting`) and in `connected()`.
 
 ## Settings
 
 Most installs need none: the module finds herdr-core's socket the way `hc` does, from `HC_SOCKET`, else
-`<XDG_RUNTIME_DIR>/herdr-core/<session>.sock`, else `~/.local/state/herdr-core/<session>/<session>.sock`, reading the
-environment of the Argus server's process.
+`<XDG_RUNTIME_DIR>/herdr-core/<session>.sock` (with `/run/user/<uid>` in place of `XDG_RUNTIME_DIR` when that is unset
+and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.sock` (`~/.local/state` when
+`XDG_STATE_HOME` is unset), reading the environment of the Argus server's process.
 
 - `socket`: herdr-core's socket path. Set it when herdr-core's own config names a socket elsewhere (that file is not
   read here), or when the Argus server runs with an environment other than `hc`'s.
@@ -602,13 +622,16 @@ environment of the Argus server's process.
   run on the agent's machine through `/bin/sh`, with the extra environment. The default runs the adapters through
   `npx` (Node and npm needed on that machine): `claude` is `@agentclientprotocol/claude-agent-acp@0.112.0` (it uses
   the Claude Code login of the machine's user), `codex` is `@agentclientprotocol/codex-acp@2.12.0`. Name an installed
-  adapter instead to start faster, and add kinds for other ACP agents. The variables `REX_*`, `HERDR_*`,
+  adapter instead to start faster, and add kinds for other ACP agents. Setting `agents` replaces the whole default:
+  list every kind wanted, `claude` and `codex` included. The variables `REX_*`, `HERDR_*`,
   `CLAUDECODE` and `CLAUDE_CODE_ENTRYPOINT` are removed before the adapter starts: inherited, they make an agent act
   on the session of whoever started herdr-core.
 
 ```json
 { "modules": { "terminals": { "settings": { "session": "work", "reconnectMs": 500,
-  "agents": { "claude": { "argv": ["claude-agent-acp"], "env": { "CLAUDE_CODE_EXECUTABLE": "/home/me/.local/bin/claude" } } } } } } }
+  "agents": {
+    "claude": { "argv": ["claude-agent-acp"], "env": { "CLAUDE_CODE_EXECUTABLE": "/home/me/.local/bin/claude" } },
+    "codex": { "argv": ["npx", "-y", "@agentclientprotocol/codex-acp@2.12.0"] } } } } } }
 ```
 
 ## Storage
@@ -649,20 +672,23 @@ server and are gone only when herdr-core ends them.
   upgrade; an unknown control message on the attach WebSocket closes it with 1003.
 - **Limits**: a request body is at most 1 MiB (the Argus server's default; larger answers 413
   `FST_ERR_CTP_BODY_TOO_LARGE`), except for the calls that carry file contents, `terminal.put`, `file.write`,
-  `file.edit`, `machine.exec` and `doc.set`, which take up to 16 MiB, herdr-core's own frame limit; `call()` has no
-  limit of its own. There is no time limit on a call here: `terminal.wait`, `terminal.run` and `terminal.send` with
+  `file.edit`, `machine.exec` and `doc.set`, which take up to 16 MiB, herdr-core's own frame limit, and `agent.prompt`,
+  whose pictures and files may make it up to 32 MiB; `call()` has no limit of its own. There is no time limit on a call here: `terminal.wait`, `terminal.run` and `terminal.send` with
   `wait` hold the request until herdr-core answers (its own `timeout`, 180 s unless its config says otherwise, ends a
   wait as a check-in), so give the HTTP client a longer timeout. A client that gives up on `machine.exec`,
   `terminal.put` or `terminal.send` gets the call cancelled in herdr-core (`$/cancelRequest`); the other calls, a
   `terminal.wait` among them, go on to their end.
 - **ACP agents**: an agent's error answers in Fastify's shape with its own codes: 404
-  `TERMINALS_AGENT_NOT_FOUND`, `TERMINALS_PERMISSION_NOT_FOUND`; 400 `TERMINALS_AGENT_KIND` (no such kind),
+  `TERMINALS_AGENT_NOT_FOUND`, `TERMINALS_PERMISSION_NOT_FOUND`, `TERMINALS_IMAGE_NOT_FOUND` (no such picture for
+  `agent.image` or `agents.image()`); 400 `TERMINALS_AGENT_KIND` (no such kind),
   `TERMINALS_PERMISSION_OPTION`, `TERMINALS_AGENT_EMPTY` (a prompt with no words, pictures or files),
   `TERMINALS_AGENT_NO_IMAGES`, `TERMINALS_AGENT_NO_FILES` (pictures or files for an agent that takes none); 409 `TERMINALS_AGENT_BUSY` (a turn is on), `TERMINALS_AGENT_ENDED` (its program
   ended: `agent.resume`), `TERMINALS_AGENT_RUNNING`, `TERMINALS_AGENT_STARTING`, `TERMINALS_AGENT_NO_SESSION`; 502
   `TERMINALS_AGENT_FAILED` (the adapter did not start: its stderr is in `err.log` beside it) and
   `TERMINALS_AGENT_ERROR` (the agent refused a request); 504 `TERMINALS_AGENT_TIMEOUT` (no answer to `initialize`,
-  `session/new` or `session/load` in 120 s; the terminal is killed). The Argus server going away loses nothing: the
+  `session/new` or `session/load` in 120 s, and the terminal is killed; or no answer to `session/set_mode` or
+  `session/set_config_option` in 120 s, from `agent.mode`, `agent.option`, or `mode` and `options` of `agent.start`,
+  and the terminal is left running). The Argus server going away loses nothing: the
   agent goes on in herdr-core and writes to its files, and when herdr-core connects again the module finds the agent
   by its labels, reads both files from the start, and answers what is still waiting (a permission stays `pending`).
   herdr-core going away ends the attach; the module attaches again when it is back. The agent's own requests to the
@@ -690,6 +716,9 @@ So any holder of the token, and any module that names `terminals` in its `needs`
 
 Give the token only to whom you would give that user's shell. Do not make the Argus server listen beyond loopback
 while this module is enabled, and disable the module (`"terminals": { "enabled": false }`) where nobody needs it.
+`in.jsonl` beside each ACP agent keeps every prompt in full, pictures and files included (in base64), on the agent's
+machine, and the module never deletes it.
+
 A browser passes the token in the `Sec-WebSocket-Protocol` header, which the server never echoes back. The module
 logs the socket's path and why a connection failed, never what goes through it.
 
@@ -700,5 +729,6 @@ logs the socket's path and why a connection failed, never what goes through it.
 - Callers that must not get a shell: there is no per-method permission; any token holder can call every method.
 - Reading a screen as cells or styles: herdr-core gives raw VT bytes (attach) or plain text (`terminal.read`), not a
   grid.
-- Moving large files: a body is at most 16 MiB, file contents base64; copy anything bigger some other way.
+- Moving large files: a body is at most 16 MiB (32 MiB for `agent.prompt`), file contents base64; copy anything
+  bigger some other way.
 - A machine without herdr-core: the module runs, but every call answers 503 until `hc` is installed and running.
