@@ -1,0 +1,701 @@
+## Purpose
+
+`terminals` lets a person, a script, an agent or another module drive terminals that stay alive: start an agent or a
+shell, type into it, wait until it is done, read its screen, watch it live, and end it. The terminals are kept by
+herdr-core (`hc`), a daemon on the same machine; this module is its door into the Argus server. Every herdr-core
+method is an endpoint, `POST /api/terminals/<method>`, whose body is the method's params and whose answer is its
+result; a terminal's screen and the stream of changes are WebSockets; and other modules get the same through
+`call()`, `attach()` and `events()`.
+
+It also runs **agents that speak ACP** (the Agent Client Protocol: Claude Code through `claude-agent-acp`, Codex
+through `codex-acp`, and any other ACP agent) in herdr-core terminals, and gives their conversation as data instead of
+a screen: the answer as it is written, tool calls with their status and diffs, permissions to answer, the plan, the
+usage. `POST /api/terminals/agent.<verb>` and the `agent.events` WebSocket. Such an agent outlives the Argus server
+like any terminal, and nothing of its conversation is lost while the server is down.
+
+## Problem
+
+herdr-core speaks JSON-RPC on a Unix socket that only the user's own processes can open, and its live streams
+(a terminal's bytes, the events) use a framed binary protocol with flow control. A browser, an HTTP client, or a module
+in the Argus server cannot use that socket as it is. Without this module each of them would run the `hc` command line
+once per call and parse its output, or implement the socket protocol, the framing and the credit themselves.
+
+## Concepts
+
+- **herdr-core and its session.** One daemon per session (`HC_SESSION`, `default` unless set), listening on one
+  socket. The module opens one connection to it, switched to framed mode by the `hello` handshake, and makes it again
+  when it is lost. `connected()` says whether it is up now.
+- **Terminal.** A program in a pseudo-terminal, kept by herdr-core. Its **address** is `t7` (or `machine/t7` for one
+  on another machine); it may also have a **name** (1 to 32 of `a-z 0-9 - _ .`, unique among live terminals). Every
+  `terminal` field takes the address or the name. Its `state` is `live` or `finished`; a finished terminal keeps its
+  facts and screen until `terminal.rm` removes it. Other facts: `argv`, `cwd`, `labels` (free `key=value` pairs, for
+  finding terminals again), `parent`, `keep`, `cols` and `rows`, `exit_code`, `reason` (why it ended).
+- **Status and turn.** A program that reports its status (an agent, through OSC 7501) has a word in `status.state`:
+  `idle`, `working`, `done`, `blocked` or `error`. `turn` goes up each time the status leaves `working`.
+  `terminal.wait` waits until the program is not `working`; a program that never reports is `working` until it
+  exits. A wait that runs out of time is a check-in (`ended: false`), not an error.
+- **Template.** A role in herdr-core's config (`templates.list`). When `argv[0]` of `terminal.run` names one, herdr-core
+  starts its command and sends its body, plus the rest of `argv`, as the first message once the agent is ready.
+- **Viewer.** A client attached to a live terminal's screen (`terminal.attach`). It gets raw VT bytes, the first paint
+  and then live output, for a terminal emulator such as xterm.js. The last active viewer sets the size; an `observe`
+  viewer only watches.
+- **Event.** A change of a terminal's facts, in order, with a rising `seq`: `created`, `lost`, `restarted`, `keep`,
+  `finished`, `removed`, `status`, `turn`, `title`, `labels`, `size`, `doc`. A subscription starts with a snapshot of
+  the matching terminals and the `seq` it is at; a `heartbeat` comes every 15 s; a reader that falls behind gets
+  `missed` and a fresh snapshot instead of the backlog.
+- **Machine.** Another computer whose herdr-core this one reaches over ssh (`machine.add`); `on` in a call runs it
+  there.
+- **Doc.** A named JSON value herdr-core keeps, with a version for safe updates (`doc.get`, `doc.set`).
+- **ACP agent.** A program that speaks the Agent Client Protocol: JSON-RPC 2.0, one message per line, on its stdin and
+  stdout. Its **kind** (`claude`, `codex`, ...) names an adapter of the settings, the command line that starts it.
+  `agent.start` runs it in a terminal of its own through a small shell script: the terminal goes into raw mode (so it
+  passes bytes unchanged), and both directions are copied as they pass to files beside the agent, on its machine:
+  `~/.local/state/argus-agents/<id>/in.jsonl` (what was sent to it) and `out.jsonl` (what it wrote), with its stderr
+  in `err.log`. The module types into the terminal through an attach and reads the agent's messages from `out.jsonl`;
+  everything it knows about an agent is rebuilt from the two files, so a restart of the Argus server loses nothing.
+  The terminal carries the labels `argus.agent` (the agent's id), `argus.kind` and `argus.dir`, by which the module
+  finds its agents again when herdr-core connects.
+- **Session, turn, entry.** An agent has one ACP session (`sessionId`). A **turn** starts with `agent.prompt` and ends
+  when the agent answers it (`stopReason`: `end_turn`, `cancelled`, `max_tokens`, `refusal`, ...); one turn at a time.
+  The conversation is a list of **entries**: `{kind:"user"|"agent"|"thought", text}`, `{kind:"tool", id, title, tool,
+  status, content, locations, input}` (status `pending`, `in_progress`, `completed`, `failed`; content as ACP gives it:
+  text, diffs, terminals) and `{kind:"turn", stopReason}`; a turn cut short by the agent's end is marked
+  `interrupted`. A **permission** is a question the agent asks before a tool runs, with options (kinds `allow_once`,
+  `allow_always`, `reject_once`, `reject_always`); it waits in `pending` until `agent.permission` answers it. A
+  **mode** (one of the agent's `modes`) sets how much it may do without asking.
+
+## Examples
+
+Every call is a `POST` with a JSON object as its body. A method that takes no params still needs `-d '{}'`: without
+a body the answer is 400 (`body must be object`).
+
+### An agent: start it with its task, wait, read, end it
+
+Start an agent from a template, in the project's folder, with a label to find it by. Give the task here rather than
+sending it later: a message sent to an agent that is still loading can be lost. `cwd` matters: without it the
+program starts where herdr-core runs.
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"argv":["reviewer","Review src/x.ts and write what you find to review.md"],"name":"review","cwd":"/home/me/project","labels":{"role":"reviewer"}}' \
+  http://127.0.0.1:7700/api/terminals/terminal.run
+```
+
+The answer is the new terminal's facts (shortened here):
+
+```json
+{
+  "address": "t7",
+  "name": "review",
+  "cwd": "/home/me/project",
+  "labels": { "role": "reviewer" },
+  "state": "live",
+  "template": "reviewer",
+  "first_message": { "sent": true, "started": true, "turn": 1 },
+  "status": { "state": "working" },
+  "turn": 0,
+  "cols": 200,
+  "rows": 120,
+  "created_ms": 1795500000000,
+  "screen": "exact"
+}
+```
+
+Without a template, `argv` is the program and its arguments, `{"argv":["claude"],"name":"agent","cwd":"..."}`, and
+`line` is a shell line instead: `{"line":"npm test","name":"tests","cwd":"..."}`. An empty body starts the machine's
+own shell. Templates are listed by `templates.list`:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{}' http://127.0.0.1:7700/api/terminals/templates.list
+```
+
+```json
+{ "templates": [{ "name": "reviewer", "description": "Reviews code", "command": "claude", "error": null }] }
+```
+
+Wait until it is not working any more (the answer comes when it stops, or after `timeout` seconds as a check-in):
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"terminal":"review","timeout":600}' http://127.0.0.1:7700/api/terminals/terminal.wait
+```
+
+```json
+{ "terminal": "t7", "ended": true, "reason": "status", "status": "idle", "turn": 1, "children": [] }
+```
+
+Send it text, as if typed and submitted with Enter, and wait for the turn it starts:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"terminal":"review","text":"Now check the tests too.","wait":true,"timeout":600}' \
+  http://127.0.0.1:7700/api/terminals/terminal.send
+```
+
+```json
+{
+  "turn": 1,
+  "status": "idle",
+  "started": true,
+  "wait": { "terminal": "t7", "ended": true, "reason": "status", "status": "idle", "turn": 2, "children": [] }
+}
+```
+
+herdr-core holds the text while a person is typing in the same terminal, and refuses a `blocked` program unless
+`"force": true`. `"if":"idle"` types only when the status is exactly that.
+
+Read the screen as text, with 50 lines of history above it:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"terminal":"review","lines":50}' http://127.0.0.1:7700/api/terminals/terminal.read
+```
+
+```json
+{ "text": "Done: two findings, written to review.md.\n> ", "complete": true, "how": "history", "why": null }
+```
+
+Press keys, or stop what it is doing:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"terminal":"review","keys":["esc"]}' http://127.0.0.1:7700/api/terminals/terminal.keys
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"terminal":"review"}' http://127.0.0.1:7700/api/terminals/terminal.interrupt
+```
+
+```json
+{ "turn": 2, "status": "idle" }
+```
+
+```json
+{ "outcome": "stopped", "key": "esc" }
+```
+
+End it (hangup, then terminate, then kill), then remove the finished terminal:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"terminal":"review"}' http://127.0.0.1:7700/api/terminals/terminal.kill
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"terminal":"review"}' http://127.0.0.1:7700/api/terminals/terminal.rm
+```
+
+`terminal.kill` answers the terminal's facts, now with `"state": "finished"` and `"reason": "killed"`;
+`terminal.rm` answers `{ "removed": "t7" }`.
+
+### An ACP agent: a conversation instead of a screen
+
+Start one (`kind` is an adapter of the settings; `on` a machine, for one elsewhere; `instructions`, text added to the
+agent's own system prompt, kept for the session and sent again when it is resumed). The answer comes once its session
+is open:
+
+```sh
+curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/json' \
+  -d '{"kind":"claude","cwd":"/home/me/app","name":"reviewer","mode":"default"}' \
+  http://127.0.0.1:7700/api/terminals/agent.start
+```
+
+```json
+{ "agent": { "id": "a1b2c3d4", "name": "reviewer", "kind": "claude", "cwd": "/home/me/app", "terminal": "t9",
+  "state": "live", "busy": false, "sessionId": "f5f1a932-8123-4a3b-9e32-b9703843d1c5", "mode": "default",
+  "modes": [{ "id": "default", "name": "Default" }, { "id": "acceptEdits", "name": "Accept Edits" }],
+  "commands": [], "pending": [], "entries": 0, "updated": 1795500000000 } }
+```
+
+Send a prompt; the answer is at once, while the turn runs (`busy: true`). A second prompt during a turn is refused
+(409 `TERMINALS_AGENT_BUSY`):
+
+```sh
+curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/json' \
+  -d '{"agent":"a1b2c3d4","text":"Review src/auth.ts for error paths."}' \
+  http://127.0.0.1:7700/api/terminals/agent.prompt
+```
+
+Follow it on `ws://127.0.0.1:7700/api/terminals/agent.events` (the token as a header or as the subprotocol
+`argus-token.<token>`, as for the attach), `?agent=a1b2c3d4` for one agent. First `{"agents":[...]}`, then:
+
+| message                                    | when                                                                            |
+| ------------------------------------------ | ------------------------------------------------------------------------------- |
+| `{"type":"entry","agent","index","entry"}` | an entry is new or changed (a tool call's status, its diff)                     |
+| `{"type":"append","agent","index","text"}` | more text for the entry at `index` (the answer as it is written)                |
+| `{"type":"agent","agent":{...}}`           | the agent changed: `state`, `busy`, `pending`, `title`, `mode`, `plan`, `usage` |
+| `{"type":"removed","agent"}`               | `agent.rm` forgot it                                                            |
+
+Or read it, from entry `from` on, with `agent.get`:
+
+```json
+{ "agent": { "id": "a1b2c3d4", "busy": false, "pending": [], "...": "..." },
+  "entries": [
+    { "kind": "user", "text": "Review src/auth.ts for error paths." },
+    { "kind": "tool", "id": "toolu_01", "title": "Read src/auth.ts", "tool": "read", "status": "completed" },
+    { "kind": "agent", "text": "Two paths swallow the error: ..." },
+    { "kind": "turn", "stopReason": "end_turn" } ] }
+```
+
+A permission waits in `pending` (`{"request":"#3","toolCallId":"toolu_02","title":"Edit src/auth.ts","options":[...]}`)
+until it is answered with one of its `optionId`s, or without `option` to answer it cancelled:
+
+```sh
+curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/json' \
+  -d '{"agent":"a1b2c3d4","request":"#3","option":"allow"}' http://127.0.0.1:7700/api/terminals/agent.permission
+```
+
+A prompt may hold pictures (a screenshot): `images`, each `{mimeType, data}` (png, jpeg, gif or webp, the bytes in
+base64, up to 10), with or without `text`. Only an agent whose `images` is true takes them (it said so
+in ACP `promptCapabilities.image`); the others refuse them with 400 `TERMINALS_AGENT_NO_IMAGES`. The prompt's entry keeps
+each picture's `mimeType` and `bytes`, not the picture.
+
+Files go the same way, embedded in the prompt (ACP embedded resources): `files`, each `{uri, mimeType}` and the contents
+as `text` (a text file) or `data` (any other, in base64), up to 10. `uri` says where the file came from
+(`file:///Users/me/notes.md`); its last part names it. Only an agent whose `files` is true takes them (ACP
+`promptCapabilities.embeddedContext`); the others refuse them with 400 `TERMINALS_AGENT_NO_FILES`. What the model sees
+is the adapter's choice: Claude's puts text into the context and sends a pdf as a document and a picture as one, and
+skips other types. The entry keeps each file's `name`, `mimeType` and `bytes`. A prompt's body may be 32 MB.
+
+Subagents (Claude's Agent and Task tools) run inside the agent's session. The Agent call's entry has `subagent`, the
+kind it started (`Explore`, `Plan`, `general-purpose`), and `title`, what it was asked; the subagent's own calls and
+words are entries with `parent`, the id of that call, kept apart from the agent's words (subagents run side by side).
+While a turn is on, the agent's `subagents` lists the ones at work, each `{id, type, title, status}`. Every tool entry
+has `name`, the tool's own name as the adapter gives it (`Bash`, `Edit`, `Agent`); `tool` is the ACP kind.
+
+A picture a tool call gives (a screenshot the agent read) is kept out of the call's entry, which goes out with every
+event: the entry's `images` names each one's `mimeType` and `bytes`, its `content` holds the same in place of the
+data, and `agent.image` (`{"agent":"a1b2c3d4","index":12,"image":0}`) gives one, `{mimeType, data}` with the bytes in
+base64; 404 `TERMINALS_IMAGE_NOT_FOUND` when the entry has no such picture.
+
+A prompt sent while a turn is on goes into that turn when the agent's `steering` is true (Claude's adapter: the
+`_session/steering` extension, as Claude Code takes what is typed while it works): the agent reads it between its
+steps, and the prompt's entry comes once it has taken it. Had the turn just ended, the prompt starts a turn of its own.
+An agent without steering refuses it with 409 `TERMINALS_AGENT_BUSY`.
+
+`agent.cancel` stops the turn (`stopReason` `cancelled`). `agent.mode` switches the mode. `options` in the agent are its
+session settings as the agent gives them (ACP `configOptions`: model, effort, mode, ...), each `{id, name, category,
+type, currentValue, options}`; `agent.option` sets one (`{"agent":"a1b2c3d4","option":"effort","value":"high"}`),
+and `options` in `agent.start` sets them once the session is open. `commands` are the agent's slash commands as it
+announces them a moment after it starts (ACP `available_commands_update`), each `{name, description, hint?}`, `hint`
+saying what goes after the name; a prompt starting with `/name` runs one. `agent.kill` ends the
+agent's program; `agent.resume` starts it again in a new terminal, with the same files, and loads its session, so the
+conversation goes on (the turn that was cut short is marked `interrupted`); `agent.rename`
+(`{"agent":"a1b2c3d4","name":"billing migration"}`) gives an agent, live or finished, another name, kept as the
+`argus.name` label of its terminal so a restart finds it (herdr-core cannot rename a terminal); `agent.rm` forgets a finished one (its
+files stay on its machine). `agent.list` gives every agent and the kinds there are. `agent.search` (`{"query":"migration"}`) finds the
+entries of every conversation, finished agents included, that hold the words, with the agent, the entry's index and the
+words around them.
+
+### A shell or a program
+
+Run tests in a terminal and wait for them: a program that does not report a status counts as working until it
+exits, so the wait ends with its exit code. `output` ends a wait when that text appears instead (for a server that
+keeps running).
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"line":"npm test","name":"tests","cwd":"/home/me/project","wait":true,"timeout":900}' \
+  http://127.0.0.1:7700/api/terminals/terminal.run
+```
+
+With `wait`, the answer also carries `wait` (how it ended: `reason` `exit` with `exit_code`, or `timeout`) and
+`output`, its text as `terminal.read` gives it.
+
+A command that needs no terminal at all goes to `machine.exec`; its output comes back base64:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"argv":["git","status","--short"],"cwd":"/home/me/project"}' \
+  http://127.0.0.1:7700/api/terminals/machine.exec
+```
+
+```json
+{ "code": 0, "signal": null, "stdout": "IE0gc3JjL3gudHMK", "stderr": "", "truncated": false, "timed_out": false, "ms": 41 }
+```
+
+### List and find terminals
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"labels":{"role":"reviewer"}}' http://127.0.0.1:7700/api/terminals/terminal.list
+```
+
+```json
+{
+  "terminals": [
+    { "address": "t7", "name": "review", "state": "live", "labels": { "role": "reviewer" }, "status": { "state": "idle" } }
+  ],
+  "machines": [],
+  "hidden_finished": 0
+}
+```
+
+Each terminal in the list has the same facts as `terminal.get` (shortened here). `{"all":true}` adds the finished
+ones.
+
+### Errors
+
+herdr-core's errors come back in Fastify's shape, with the code `TERMINALS_<KIND>`; herdr-core's hint, when it gives
+one, ends the message. While herdr-core is not connected:
+
+```json
+{
+  "statusCode": 503,
+  "code": "TERMINALS_UNAVAILABLE",
+  "error": "Service Unavailable",
+  "message": "herdr-core is not connected"
+}
+```
+
+A body that does not fit herdr-core's schema is refused here and never reaches it:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{}' http://127.0.0.1:7700/api/terminals/terminal.get
+```
+
+```json
+{
+  "statusCode": 400,
+  "code": "FST_ERR_VALIDATION",
+  "error": "Bad Request",
+  "message": "body must have required property 'terminal'"
+}
+```
+
+### The other methods
+
+Each is `POST /api/terminals/<method>` with the body shown. `argus skill terminals` shows every param and answer
+schema, with herdr-core's descriptions and an example body and answer for each (from `examples.ts`).
+
+| Method            | Body                                                                           | What it does                                                |
+| ----------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------- |
+| `terminal.get`    | `{"terminal":"t7"}`                                                            | One terminal's facts, live or finished.                     |
+| `terminal.label`  | `{"terminal":"t7","labels":{"role":"reviewer","old":""}}`                      | Sets labels; an empty value removes one.                    |
+| `terminal.keep`   | `{"terminal":"t7","keep":true}`                                                | A lost program is replaced by a shell in place.             |
+| `terminal.put`    | `{"terminal":"t7","name":"shot.png","data":"<base64>"}`                        | Writes a file beside the terminal; answers its `path`.      |
+| `file.read`       | `{"path":"/home/me/project/src/x.ts","offset":1,"limit":40}`                   | Lines of a text file.                                       |
+| `file.write`      | `{"path":"/home/me/project/src/x.ts","data":"ZXhwb3J0IGNvbnN0IHggPSAxCg=="}`   | Writes a whole file (base64), making missing folders.       |
+| `file.edit`       | `{"path":"/home/me/project/src/x.ts","edits":[{"old":"x = 1","new":"x = 2"}]}` | Exact replacements, all made or none.                       |
+| `doc.get`         | `{"name":"board"}`                                                             | A stored JSON value and its version.                        |
+| `doc.set`         | `{"name":"board","value":{"columns":[]},"version":0}`                          | Writes it if the version still matches.                     |
+| `server.status`   | `{}`                                                                           | herdr-core's version, pid, uptime and terminal counts.      |
+| `server.restart`  | `{}`                                                                           | Restarts herdr-core; the programs keep running.             |
+| `server.stop`     | `{}`                                                                           | Stops herdr-core and every program in it.                   |
+| `machine.list`    | `{}`                                                                           | The machines added, and their lines.                        |
+| `machine.add`     | `{"target":"me@10.0.0.7","name":"box"}`                                        | Reaches another machine over ssh and keeps it under a name. |
+| `machine.connect` | `{"machine":"box"}`                                                            | Dials it now.                                               |
+| `machine.rename`  | `{"machine":"box","new_name":"vps"}`                                           | Renames it here.                                            |
+| `machine.rm`      | `{"machine":"box"}`                                                            | Forgets it; its terminals keep running there.               |
+| `rpc.discover`    | `{}`                                                                           | herdr-core's whole API as an OpenRPC document.              |
+
+### Watch a terminal live: the attach WebSocket
+
+`ws://127.0.0.1:7700/api/terminals/terminal.attach?terminal=<t>&cols=<n>&rows=<n>`, with `observe=true` to watch
+without setting the size and `history=<lines>` to see scrollback first (`cols` 80 and `rows` 24 when left out). A
+browser cannot send a header on a WebSocket, so it passes the token as the subprotocol `argus-token.<token>`, beside
+one more protocol, which is the one the server selects. This works in a browser and in Node:
+
+```ts
+const token = '...' // the output of `argus token`
+const ws = new WebSocket('ws://127.0.0.1:7700/api/terminals/terminal.attach?terminal=review&cols=120&rows=40', [
+  'argus',
+  `argus-token.${token}`,
+])
+ws.binaryType = 'arraybuffer'
+ws.onmessage = (event) => {
+  if (typeof event.data === 'string') console.log('control', JSON.parse(event.data))
+  else term.write(new Uint8Array(event.data)) // raw VT bytes, for xterm.js or another emulator
+}
+ws.onopen = () => {
+  ws.send(new TextEncoder().encode('ls\r')) // keystrokes, as binary
+  ws.send(JSON.stringify({ resize: [100, 30] }))
+}
+```
+
+A client that can send headers (websocat, a server-side library) may send `Authorization: Bearer <token>` instead.
+
+The exchange:
+
+| Direction        | Message                                     | Meaning                                                    |
+| ---------------- | ------------------------------------------- | ---------------------------------------------------------- |
+| server to client | `{"attached":{...the terminal's facts...}}` | first, once attached                                       |
+| server to client | binary                                      | the first paint, then live output                          |
+| server to client | `{"resize":[cols,rows]}`                    | a size change herdr-core sent on the stream                |
+| server to client | `{"closed":{...}}`                          | the stream ended: herdr-core's reason, or `null` on a loss |
+| server to client | `{"error":{statusCode,code,error,message}}` | refused (no such terminal: `TERMINALS_NOT_FOUND`)          |
+| client to server | binary                                      | keystrokes, as raw bytes                                   |
+| client to server | `{"input":"ls\r"}`                          | the same, as text                                          |
+| client to server | `{"resize":[cols,rows]}`                    | the viewer's new size                                      |
+| client to server | `{"focus":true}`                            | the viewer gained or lost focus                            |
+| client to server | `{"facts":{...}}`                           | the viewer's colors and cell size (herdr-core's `Display`) |
+
+Closing the WebSocket detaches the viewer; the terminal keeps running.
+
+### Follow changes: the events WebSocket
+
+`ws://127.0.0.1:7700/api/terminals/events.subscribe`, filtered by `terminal=<t>`, `children_of=<t>`, or
+`label=key=value` (repeatable; URL-encode the `=` inside: `label=role%3Dreviewer`). The token goes the same way as for
+attach. Every message is JSON text:
+
+```ts
+const ws = new WebSocket('ws://127.0.0.1:7700/api/terminals/events.subscribe?label=role%3Dreviewer', [
+  'argus',
+  `argus-token.${token}`,
+])
+ws.onmessage = (event) => console.log(JSON.parse(event.data))
+```
+
+The first message is the snapshot, `{"subscribed":{"seq":41,"terminals":[...]}}`: events after `seq` follow. Then
+each notification is passed on as herdr-core sends it, `{"jsonrpc":"2.0","method":"event","params":{...}}`, with
+`method` `heartbeat` every 15 s and `missed` (with a fresh snapshot) for a reader that fell behind. `params` carries
+the event's `seq` and what changed; its fields are herdr-core's own, are not described in its OpenRPC document, and
+are not checked here. After a `missed` snapshot, ignore events whose `seq` is not above the snapshot's.
+
+### From another module
+
+Name `terminals` in the module's `package.json`:
+
+```json
+{ "argus": { "name": "dispatcher", "core": "^0.2.0", "needs": { "modules": { "terminals": "^0.1.0" } } } }
+```
+
+Then call it through `app.modules`:
+
+```ts
+const { terminals } = app.modules
+
+// Any herdr-core method, with its params: as POST /api/terminals/<method>, but the params are not checked here.
+const agent = (await terminals.call('terminal.run', {
+  argv: ['reviewer', 'Review src/x.ts'],
+  name: 'review',
+  cwd: '/home/me/project',
+})) as { address: string }
+await terminals.call('terminal.wait', { terminal: agent.address, timeout: 600 })
+const { text } = (await terminals.call('terminal.read', { terminal: agent.address })) as { text: string }
+
+// herdr-core's errors reject with an error whose `kind` is herdr-core's: not_found, invalid_params, unavailable, ...
+try {
+  await terminals.call('terminal.get', { terminal: 't99' })
+} catch (err) {
+  if ((err as { kind?: string }).kind !== 'not_found') throw err
+}
+
+// The terminals' changes: the snapshot, then every notification, until close().
+const events = await terminals.events({ labels: { role: 'reviewer' } })
+console.log(events.seq, events.terminals.length)
+for await (const note of events) {
+  if (note.method !== 'event') continue // heartbeat or missed
+  console.log(note.params)
+  break // or keep reading; close() from elsewhere also ends the loop
+}
+events.close()
+
+// A live screen: raw bytes out, keys in.
+const view = await terminals.attach({ terminal: agent.address, cols: 120, rows: 40 })
+view.write('ls\r')
+for await (const chunk of view.output) {
+  console.log(Buffer.from(chunk).toString()) // a Uint8Array of VT bytes: the first paint, then live output
+  break
+}
+view.close()
+console.log(await view.ended) // 'closed'
+```
+
+## API for other modules
+
+The type is `TerminalsApi`, exported from `modules/terminals/index.ts` with `AttachParams`, `Attachment`,
+`EventFilter` and `EventStream`, and added to `ArgusModules`, so `app.modules.terminals` is typed. Nothing here
+touches a store: every function goes to herdr-core over the module's one connection.
+
+```ts
+call(method: string, params?: Record<string, unknown>): Promise<unknown>
+```
+
+Calls a herdr-core method with `params` (default `{}`) and resolves with its result, as it came. Unlike the endpoint,
+the params are not checked against herdr-core's schema here: herdr-core checks them. It rejects with an `HcError`
+(`kind`, `message`, `data`): herdr-core's own kind (`not_found`, `invalid_params`, `name_taken`, ...), or
+`unavailable` when herdr-core is not connected or the connection is lost during the call. Use `attach()` and
+`events()` for `terminal.attach` and `events.subscribe`: through `call()` they open a stream nobody reads.
+
+```ts
+connected(): boolean
+```
+
+Whether the connection to herdr-core is up now.
+
+```ts
+methods(): string[]
+```
+
+The herdr-core methods the endpoints were made from when the module started (every method but `hello`,
+`terminal.attach` and `events.subscribe`).
+
+```ts
+events(filter?: { terminal?: string; children_of?: string; labels?: Record<string, string> }): Promise<EventStream>
+```
+
+Subscribes to the terminals' changes. Resolves with an `EventStream`: `seq` (events after it follow), `terminals`
+(the matching terminals now), an async iterator of each notification as herdr-core sends it (`{ jsonrpc, method,
+params }`, `method` being `event`, `heartbeat` or `missed`), and `close()`. Each notification is acknowledged to
+herdr-core as it is read, so a reader that stops reading holds back only its own stream. The iterator ends on
+`close()`, when herdr-core ends the stream, or when the connection is lost. Rejects like `call()`.
+
+```ts
+attach(params: { terminal: string; cols: number; rows: number; observe?: boolean; history?: number; [param: string]: unknown }): Promise<Attachment>
+```
+
+Attaches a viewer to a live terminal; other params of herdr-core's `terminal.attach` are passed on as they are.
+Resolves with an `Attachment`: `terminal` (its facts), `output` (an async iterable of `Uint8Array` chunks of raw VT
+bytes: the first paint, then live output; acknowledged as they are read), `write(input)` (keys, as a string or bytes),
+`resize(cols, rows)`, `focus(focused)`, `close()` (detaches), and `ended`, which resolves with herdr-core's reason when
+it ends the stream, `null` when the connection is lost, or `'closed'` after `close()`. `write`, `resize` and `focus`
+do nothing once it has ended. Rejects like `call()`; `not_found` for a terminal herdr-core does not have.
+
+```ts
+onCall(listener: (call: { method: string; params: Record<string, unknown>; result: unknown }) => void | Promise<void>): () => void
+```
+
+Calls `listener` after every call herdr-core answered, whether it came through `POST /api/terminals/<method>` or
+`call()`, and before the caller gets the answer: a listener that records a `terminal.send` has done so when the sender
+hears back. A refused call is not told. Listeners run one after another; one that throws or rejects is logged as `a
+listener of terminals calls failed` and changes nothing for the caller or the others. Returns the function that
+removes the listener.
+
+```ts
+agents: {
+  list(): AgentView[]
+  get(id: string, from?: number): Promise<{ agent: AgentView; entries: Entry[] }>
+  subscribe(listener: (event: AgentEvent) => void): () => void
+  found(): Promise<void>
+}
+```
+
+The ACP agents, for a module that keeps or shows their conversations (the journal records them): `list()` and `get()`
+are what `agent.list` and `agent.get` answer (`get` rejects with `statusCode` 404 for an agent that is not there),
+`subscribe()` gives every change as the `agent.events` WebSocket sends it and returns the function that removes the
+listener, and `found()` resolves when the agents herdr-core keeps have been found again after the last connect, so
+that `list()` is whole.
+
+## Events
+
+Other modules subscribe with `events(filter)` and stop with `close()` on what it returns; clients use the
+`events.subscribe` WebSocket and stop by closing it. Both are shown in Examples. Each notification is herdr-core's own,
+passed on unchanged: `{ "jsonrpc": "2.0", "method": "event" | "heartbeat" | "missed", "params": { ... } }`. Its own
+calls are told to listeners of `onCall()` (see the API above); it adds no other events. The connection to herdr-core coming and going shows only in the log (`herdr-core
+connected`, `herdr-core lost; reconnecting`) and in `connected()`.
+
+## Settings
+
+Most installs need none: the module finds herdr-core's socket the way `hc` does, from `HC_SOCKET`, else
+`<XDG_RUNTIME_DIR>/herdr-core/<session>.sock`, else `~/.local/state/herdr-core/<session>/<session>.sock`, reading the
+environment of the Argus server's process.
+
+- `socket`: herdr-core's socket path. Set it when herdr-core's own config names a socket elsewhere (that file is not
+  read here), or when the Argus server runs with an environment other than `hc`'s.
+- `session`: the hc session to reach, as `HC_SESSION` names it. Set it to drive a session other than `default`, such
+  as one kept apart for tests. It is not used when `socket` or `HC_SOCKET` is set.
+- `reconnectMs`: how long to wait between tries to reach herdr-core while it is not there. Lower it if the routes
+  should come back sooner after herdr-core starts.
+- `agents`: the kinds `agent.start` can run, each `{ "argv": [...], "env": {...} }`: an ACP adapter's command line,
+  run on the agent's machine through `/bin/sh`, with the extra environment. The default runs the adapters through
+  `npx` (Node and npm needed on that machine): `claude` is `@agentclientprotocol/claude-agent-acp@0.112.0` (it uses
+  the Claude Code login of the machine's user), `codex` is `@agentclientprotocol/codex-acp@2.12.0`. Name an installed
+  adapter instead to start faster, and add kinds for other ACP agents. The variables `REX_*`, `HERDR_*`,
+  `CLAUDECODE` and `CLAUDE_CODE_ENTRYPOINT` are removed before the adapter starts: inherited, they make an agent act
+  on the session of whoever started herdr-core.
+
+```json
+{ "modules": { "terminals": { "settings": { "session": "work", "reconnectMs": 500,
+  "agents": { "claude": { "argv": ["claude-agent-acp"], "env": { "CLAUDE_CODE_EXECUTABLE": "/home/me/.local/bin/claude" } } } } } } }
+```
+
+## Storage
+
+No store. The ACP agents' conversations are files on each agent's machine, written by the agent's own terminal, not
+by the Argus server: `~/.local/state/argus-agents/<id>/in.jsonl`, `out.jsonl`, `err.log` (and a FIFO, `in.fifo`, while
+it runs). They grow with the conversation and are never removed by the module, `agent.rm` included; delete the folder
+to forget a conversation for good. The module itself keeps nothing else. It reads `herdr-core.openrpc.json`
+(herdr-core 0.1.21's API, shipped beside its code) when herdr-core is not there at start. The terminals, their
+screens and history, docs and machines are herdr-core's, kept by that daemon; they outlive a restart of the Argus
+server and are gone only when herdr-core ends them.
+
+## Failure modes
+
+- **herdr-core not there at start**: the module starts anyway, with the endpoints made from its bundled copy of
+  herdr-core 0.1.21's API, logs `herdr-core is not reachable; its routes answer 503 until it is`, and tries again
+  every `reconnectMs`. Until it connects, every `POST` endpoint answers 503 `TERMINALS_UNAVAILABLE`, both WebSockets
+  send that error and close with 1013, and the API rejects with `unavailable`.
+- **The endpoints are fixed at start.** They come from herdr-core's `rpc.discover` when it answers at start, else
+  from the bundled copy, and are not made again when herdr-core connects later or is updated. A method the running
+  herdr-core lacks answers with its error (most likely 502); a method it added appears after the Argus server
+  restarts. A `rpc.discover` answer that is not an OpenRPC document fails the module (503 `ARGUS_MODULE_FAILED`).
+- **herdr-core lost after start** (stopped, restarted, crashed): calls in progress answer 503 `TERMINALS_UNAVAILABLE`;
+  every attach ends (`{"closed":null}`, then close 1000; `ended` resolves `null`); every event stream ends (close
+  1000; the iterator ends). The module logs `herdr-core lost; reconnecting` and connects again by itself; clients
+  must attach and subscribe again. A frame from herdr-core larger than 16 MiB is treated as a loss.
+- **herdr-core's errors** become Fastify's shape with the code `TERMINALS_<KIND>`: 400 for `invalid_params`,
+  `invalid_template`, `config`, `needs_target`, `needs_framed`, `not_text`, `edit_failed`; 404 for `not_found`,
+  `machine_unknown`; 409 for `name_taken`, `already_added`, `finished`, `live`, `conflict`, `blocked`,
+  `status_mismatch`, `cancelled`, `needs_update`; 503 for `unavailable`; 502 for any other kind (`spawn_failed`,
+  `io`, `unreachable`, `internal`, ...). On a WebSocket the same error is sent as `{"error":{...}}`, then the socket
+  closes with 1013 (503) or 1008 (anything else), the code as its reason.
+- **Bad input**: no token answers 401 (`ARGUS_UNAUTHORIZED`). A body that does not fit herdr-core's schema for the
+  method (a missing param, an unknown one, a wrong type) answers 400 `FST_ERR_VALIDATION` and is not sent; formats
+  (`uint16`, `uint64`) and other limits are left to herdr-core, which answers 400 `TERMINALS_INVALID_PARAMS`. No
+  body answers 400 (`body must be object`), an empty JSON body 400 `FST_ERR_CTP_EMPTY_JSON_BODY`, and an unknown
+  method 404. A WebSocket query that does not fit (no `terminal`, a `label` without `=`) is refused before the
+  upgrade; an unknown control message on the attach WebSocket closes it with 1003.
+- **Limits**: a request body is at most 1 MiB (the Argus server's default; larger answers 413
+  `FST_ERR_CTP_BODY_TOO_LARGE`), except for the calls that carry file contents, `terminal.put`, `file.write`,
+  `file.edit`, `machine.exec` and `doc.set`, which take up to 16 MiB, herdr-core's own frame limit; `call()` has no
+  limit of its own. There is no time limit on a call here: `terminal.wait`, `terminal.run` and `terminal.send` with
+  `wait` hold the request until herdr-core answers (its own `timeout`, 180 s unless its config says otherwise, ends a
+  wait as a check-in), so give the HTTP client a longer timeout. A client that gives up on `machine.exec`,
+  `terminal.put` or `terminal.send` gets the call cancelled in herdr-core (`$/cancelRequest`); the other calls, a
+  `terminal.wait` among them, go on to their end.
+- **ACP agents**: an agent's error answers in Fastify's shape with its own codes: 404
+  `TERMINALS_AGENT_NOT_FOUND`, `TERMINALS_PERMISSION_NOT_FOUND`; 400 `TERMINALS_AGENT_KIND` (no such kind),
+  `TERMINALS_PERMISSION_OPTION`, `TERMINALS_AGENT_EMPTY` (a prompt with no words, pictures or files),
+  `TERMINALS_AGENT_NO_IMAGES`, `TERMINALS_AGENT_NO_FILES` (pictures or files for an agent that takes none); 409 `TERMINALS_AGENT_BUSY` (a turn is on), `TERMINALS_AGENT_ENDED` (its program
+  ended: `agent.resume`), `TERMINALS_AGENT_RUNNING`, `TERMINALS_AGENT_STARTING`, `TERMINALS_AGENT_NO_SESSION`; 502
+  `TERMINALS_AGENT_FAILED` (the adapter did not start: its stderr is in `err.log` beside it) and
+  `TERMINALS_AGENT_ERROR` (the agent refused a request); 504 `TERMINALS_AGENT_TIMEOUT` (no answer to `initialize`,
+  `session/new` or `session/load` in 120 s; the terminal is killed). The Argus server going away loses nothing: the
+  agent goes on in herdr-core and writes to its files, and when herdr-core connects again the module finds the agent
+  by its labels, reads both files from the start, and answers what is still waiting (a permission stays `pending`).
+  herdr-core going away ends the attach; the module attaches again when it is back. The agent's own requests to the
+  client other than permissions (`fs/*`, `terminal/*`) are refused (`-32601`): the module offers neither, so the
+  agent reads, writes and runs commands itself.
+- **Who is calling**: herdr-core links a `terminal.wait` to the turn of an earlier `terminal.send` from the same
+  caller. Every call through this module comes over its one connection, and the module sets no `caller` of its own,
+  so to wait for the turn a send started, use `"wait": true` on the send itself. `cwd` defaults to herdr-core's own
+  folder, not the caller's: name it.
+
+## Security
+
+The token of the Argus server is a shell as the user who runs herdr-core. herdr-core has no password or permission of
+its own: anyone who can open its socket can do all it does, and this module puts that socket behind the Argus token.
+So any holder of the token, and any module that names `terminals` in its `needs`, can:
+
+- run any program, or any shell line, as that user (`terminal.run`, `machine.exec`), with any environment (`env`) and
+  in any folder;
+- read, write and edit any file that user can (`file.read`, `file.write`, `file.edit`, `terminal.put`);
+- type into, read, watch and kill every terminal of that herdr-core session, including ones a person or another agent
+  is using (`terminal.send`, `terminal.keys`, `terminal.read`, the attach WebSocket, `terminal.kill`);
+- stop herdr-core and every program in it (`server.stop`), or restart it with another environment
+  (`server.restart`);
+- make herdr-core ssh to other machines and do all of the above there (`machine.add`, then `on`).
+
+Give the token only to whom you would give that user's shell. Do not make the Argus server listen beyond loopback
+while this module is enabled, and disable the module (`"terminals": { "enabled": false }`) where nobody needs it.
+A browser passes the token in the `Sec-WebSocket-Protocol` header, which the server never echoes back. The module
+logs the socket's path and why a connection failed, never what goes through it.
+
+## Not for
+
+- Isolation: every program runs as the same user, with that user's files and keys. For an untrusted task, use a
+  sandbox (a container or a VM), and drive the terminals inside it.
+- Callers that must not get a shell: there is no per-method permission; any token holder can call every method.
+- Reading a screen as cells or styles: herdr-core gives raw VT bytes (attach) or plain text (`terminal.read`), not a
+  grid.
+- Moving large files: a body is at most 16 MiB, file contents base64; copy anything bigger some other way.
+- A machine without herdr-core: the module runs, but every call answers 503 until `hc` is installed and running.

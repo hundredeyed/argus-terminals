@@ -1,0 +1,5 @@
+{
+  // Type-checked against the core it is installed in: modules/terminals of hundredeyed/argus.
+  "extends": "../../tsconfig.json",
+  "include": ["."]
+}

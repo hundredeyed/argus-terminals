@@ -1,0 +1,306 @@
+// The terminals module: terminals that stay alive, from herdr-core (`hc`), over HTTP, WebSockets and an API for other
+// modules. Every herdr-core method is a route, POST /api/terminals/<method>, described and checked by herdr-core's own
+// schema; a terminal's screen and the stream of changes are WebSockets. The terminals live in herdr-core, so they
+// outlive a restart of the Argus server.
+import fs from 'node:fs'
+import { STATUS_CODES } from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+
+import { Type, type Static } from '@fastify/type-provider-typebox'
+import { Ajv } from 'ajv'
+import type { ArgusApp, ArgusModule } from 'argus'
+
+import { agentRoutes, hcHost } from './agent-routes.ts'
+import { Agents } from './agents.ts'
+import type { AgentEvent, AgentView, Entry } from './agents.ts'
+import { EXAMPLES } from './examples.ts'
+import { Hc, HcError, isObject } from './hc.ts'
+import { answerOf, methodsOf } from './openrpc.ts'
+import type { Method } from './openrpc.ts'
+import { attachRoute, attachStream, eventsRoute, eventStream } from './streams.ts'
+import type { Attachment, AttachParams, EventFilter, EventStream } from './streams.ts'
+
+export type { Attachment, AttachParams, EventFilter, EventStream }
+/** @public (knip: what a module that needs terminals catches from its calls: `err.kind`, `err.message`) */
+export type { HcError }
+
+export const settings = Type.Object(
+  {
+    socket: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: 1000,
+        description:
+          "herdr-core's socket. Without it: HC_SOCKET, else <XDG_RUNTIME_DIR>/herdr-core/<session>.sock, else ~/.local/state/herdr-core/<session>/<session>.sock, as hc finds it.",
+        examples: ['/home/me/.local/state/herdr-core/default/default.sock'],
+      }),
+    ),
+    session: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: 100,
+        pattern: '^[^/\\\\:*?"<>|]+$',
+        description: 'The hc session, as HC_SESSION names it. Without it: HC_SESSION, else default.',
+        examples: ['default'],
+      }),
+    ),
+    reconnectMs: Type.Integer({
+      minimum: 100,
+      maximum: 60_000,
+      default: 1000,
+      description: 'How long to wait between tries to reach herdr-core while it is not there.',
+    }),
+    agents: Type.Record(
+      Type.String({ pattern: '^[a-z][a-z0-9-]{0,49}$' }),
+      Type.Object(
+        {
+          argv: Type.Array(Type.String({ minLength: 1, maxLength: 4096 }), { minItems: 1, maxItems: 100 }),
+          env: Type.Optional(Type.Record(Type.String({ maxLength: 200 }), Type.String({ maxLength: 4096 }))),
+        },
+        { additionalProperties: false },
+      ),
+      {
+        default: {
+          claude: { argv: ['npx', '-y', '@agentclientprotocol/claude-agent-acp@0.112.0'] },
+          codex: { argv: ['npx', '-y', '@agentclientprotocol/codex-acp@2.12.0'] },
+        },
+        description:
+          'The kinds of agent agent.start can run: each an ACP adapter, its command line and extra environment, run on the machine the agent is on.',
+      },
+    ),
+  },
+  { additionalProperties: false },
+)
+
+export type TerminalsSettings = Static<typeof settings>
+
+export interface TerminalsApi {
+  // Calls a herdr-core method, as POST /api/terminals/<method> does. Rejects with an HcError (`kind`: not_found,
+  // invalid_params, unavailable, ...).
+  call(method: string, params?: Record<string, unknown>): Promise<unknown>
+  // Whether herdr-core is connected now.
+  connected(): boolean
+  // The methods the routes were made from.
+  methods(): string[]
+  // The terminals' changes as they happen: a snapshot first, then every event, until close().
+  events(filter?: EventFilter): Promise<EventStream>
+  // A live terminal's screen as raw bytes, and its keyboard, until close().
+  attach(params: AttachParams): Promise<Attachment>
+  // Calls listener after every call that herdr-core answered, through a route or call(), before the caller gets the
+  // answer. A listener's failure is logged and changes nothing. Answers the function that removes it.
+  onCall(listener: CallListener): () => void
+  // The ACP agents, as the agent.* routes give them: for a module that keeps or shows their conversations.
+  agents: AgentsApi
+}
+
+/** The ACP agents for other modules: the ones there are, a conversation, and every change as it happens. */
+export interface AgentsApi {
+  list(): AgentView[]
+  // An agent and its conversation from entry `from` on; rejects (statusCode 404) for one that is not there.
+  get(id: string, from?: number): Promise<{ agent: AgentView; entries: Entry[] }>
+  // Calls listener for every change (as the agent.events WebSocket sends them). Answers the function that removes it.
+  subscribe(listener: (event: AgentEvent) => void): () => void
+  // Resolves when the agents herdr-core keeps have been found again (after the last connect): list() is whole then.
+  found(): Promise<void>
+}
+
+/** A call herdr-core answered: the method, the params it was given and its answer. */
+export interface Call {
+  method: string
+  params: Record<string, unknown>
+  result: unknown
+}
+
+export type CallListener = (call: Call) => void | Promise<void>
+
+declare module 'argus' {
+  interface ArgusModules {
+    terminals: TerminalsApi
+  }
+}
+
+// Where hc itself would find the socket (crates/herdr-core/src/paths.rs and platform/unix.rs). A socket named in
+// herdr-core's own config.toml is not read here: name it in the settings.
+export function socketPath(given: Omit<TerminalsSettings, 'agents'>, env: NodeJS.ProcessEnv = process.env): string {
+  if (given.socket !== undefined) return given.socket
+  const named = set(env.HC_SOCKET)
+  if (named !== undefined) return named
+  const session = given.session ?? set(env.HC_SESSION?.trim()) ?? 'default'
+  const userRun = `/run/user/${String(os.userInfo().uid)}`
+  const runtime = set(env.XDG_RUNTIME_DIR) ?? (fs.existsSync(userRun) ? userRun : undefined)
+  if (runtime !== undefined) return path.join(runtime, 'herdr-core', `${session}.sock`)
+  const stateHome = set(env.XDG_STATE_HOME) ?? path.join(os.homedir(), '.local', 'state')
+  return path.join(stateHome, 'herdr-core', session, `${session}.sock`)
+}
+
+// An environment variable that is set to something: an empty one counts as unset, as hc reads them.
+const set = (value: string | undefined): string | undefined => (value === undefined || value === '' ? undefined : value)
+
+// The copy of herdr-core's API this module was written against, used when the daemon is not there at start.
+function bundledDoc(): unknown {
+  return JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'herdr-core.openrpc.json'), 'utf8'))
+}
+
+// herdr-core's schemas are JSON Schema with formats of their own (uint16, uint64, ...), checked by herdr-core when it
+// gets the call; here they are checked for shape only, with nothing coerced and nothing added.
+const ajv = new Ajv({ strict: false, validateFormats: false, allErrors: false })
+
+// What Fastify sends for an error it raised itself (a body that fails the schema), which reaches this route's
+// serializer as the Error.
+function fastifyShape(err: Error): Record<string, unknown> {
+  const status = 'statusCode' in err && typeof err.statusCode === 'number' ? err.statusCode : 500
+  return {
+    statusCode: status,
+    ...('code' in err && typeof err.code === 'string' && { code: err.code }),
+    error: STATUS_CODES[status] ?? 'Error',
+    message: status >= 500 ? 'internal error' : err.message,
+  }
+}
+
+// An error answer, in Fastify's shape: TERMINALS_<KIND> for herdr-core's own errors (TERMINALS_NOT_FOUND,
+// TERMINALS_INVALID_PARAMS, TERMINALS_UNAVAILABLE when herdr-core is not connected, ...).
+const Refusal = Type.Object(
+  {
+    statusCode: Type.Integer(),
+    code: Type.String(),
+    error: Type.String(),
+    message: Type.String(),
+  },
+  {
+    examples: [
+      {
+        statusCode: 404,
+        code: 'TERMINALS_NOT_FOUND',
+        error: 'Not Found',
+        message: 'no terminal "t9" (see `hc ls --all`)',
+      },
+    ],
+  },
+)
+
+// The calls herdr-core can give up on $/cancelRequest.
+const CANCELLABLE = new Set(['machine.exec', 'terminal.put', 'terminal.send'])
+// The calls that carry file contents: their bodies may be up to herdr-core's frame limit, not the server's 1 MiB.
+const LARGE_BODIES = new Set(['terminal.put', 'file.write', 'file.edit', 'machine.exec', 'doc.set'])
+const MAX_BODY = 16 << 20
+
+function addRoute(app: ArgusApp, hc: Hc, method: Method, answered: (call: Call) => Promise<void>): void {
+  // herdr-core's schemas carry no examples: the module's own go with them.
+  const example = Object.hasOwn(EXAMPLES, method.name) ? EXAMPLES[method.name] : undefined
+  const bodySchema = example === undefined ? method.body : { ...method.body, examples: [example.body] }
+  const answerSchema = example === undefined ? method.answer : { ...method.answer, examples: [example.answer] }
+  app.post(
+    `/${method.name}`,
+    {
+      schema: {
+        description: method.description,
+        body: bodySchema,
+        response: { 200: answerSchema, '4xx': Refusal, '5xx': Refusal },
+      },
+      validatorCompiler: ({ schema }) => ajv.compile(schema),
+      ...(LARGE_BODIES.has(method.name) && { bodyLimit: MAX_BODY }),
+      // herdr-core's answer goes out as it came: its schema documents it, and is not used to cut it down.
+      serializerCompiler: () => (data) => JSON.stringify(data instanceof Error ? fastifyShape(data) : data),
+    },
+    async (request, reply) => {
+      const body = isObject(request.body) ? request.body : {}
+      const call = hc.begin(method.name, body)
+      // A client gone before the answer: herdr-core gives up the calls it can (an exec, a put, a held send).
+      if (CANCELLABLE.has(method.name)) {
+        reply.raw.once('close', () => {
+          if (!reply.raw.writableFinished && hc.pending(call.id)) hc.cancel(call.id)
+        })
+      }
+      try {
+        const result = await call.result
+        await answered({ method: method.name, params: body, result })
+        return result
+      } catch (err) {
+        if (!(err instanceof HcError)) throw err
+        const answer = answerOf(err)
+        return reply.code(answer.statusCode).send(answer)
+      }
+    },
+  )
+}
+
+const terminals: ArgusModule<TerminalsApi, TerminalsSettings> = async (app, config) => {
+  const socket = socketPath(config)
+  // The agents found again in herdr-core each time it connects: their terminals outlived whatever went away.
+  let found: Promise<void> = Promise.resolve()
+  const recover = () => {
+    found = agents.recover().catch((err: unknown) => {
+      app.log.warn({ err }, 'the agents could not be found again')
+    })
+  }
+  const hc = new Hc({
+    socket,
+    reconnectMs: config.reconnectMs,
+    onState: (state, detail) => {
+      if (state === 'connected') {
+        app.log.info({ socket, version: detail }, 'herdr-core connected')
+        recover()
+      } else app.log.warn({ socket, reason: detail }, 'herdr-core lost; reconnecting')
+    },
+  })
+  const agents = new Agents(hcHost(hc), config.agents, app.log)
+  app.addHook('onClose', async () => {
+    agents.close()
+    hc.close()
+  })
+
+  // The routes are the daemon's methods when it answers, else those of the copy this module ships with; either way
+  // the module starts, and reaches the daemon when it is there.
+  let doc: unknown
+  try {
+    await hc.connect()
+    doc = await hc.call('rpc.discover')
+  } catch (err) {
+    if (!(err instanceof HcError)) throw err
+    app.log.warn({ socket, reason: err.message }, 'herdr-core is not reachable; its routes answer 503 until it is')
+    hc.connectInBackground()
+    doc = bundledDoc()
+  }
+  // The listeners of onCall, told in turn; one that fails is logged and the others are still told.
+  const listeners = new Set<CallListener>()
+  const answered = async (call: Call) => {
+    for (const listener of listeners) {
+      try {
+        await listener(call)
+      } catch (err) {
+        app.log.warn({ err, method: call.method }, 'a listener of terminals calls failed')
+      }
+    }
+  }
+
+  const methods = methodsOf(doc)
+  for (const method of methods) addRoute(app, hc, method, answered)
+  attachRoute(app, hc)
+  eventsRoute(app, hc)
+  agentRoutes(app, agents, Refusal)
+
+  return {
+    call: async (method, params = {}) => {
+      const result = await hc.call(method, params)
+      await answered({ method, params, result })
+      return result
+    },
+    connected: () => hc.connected,
+    methods: () => methods.map((m) => m.name),
+    events: (filter = {}) => eventStream(hc, filter),
+    attach: (params) => attachStream(hc, params),
+    onCall: (listener) => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    agents: {
+      list: () => agents.list(),
+      get: (id, from) => agents.get(id, from),
+      subscribe: (listener) => agents.subscribe(listener),
+      found: () => found,
+    },
+  }
+}
+
+export default terminals

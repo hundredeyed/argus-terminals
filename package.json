@@ -1,0 +1,26 @@
+{
+  "name": "argus-terminals",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Terminals that stay alive, from herdr-core: every hc method over HTTP, a terminal's screen and the terminals' changes over WebSockets, and the same for other modules.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hundredeyed/argus-terminals"
+  },
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
+    "check": "../../node_modules/.bin/tsc --noEmit -p .",
+    "lint": "../../node_modules/.bin/oxlint --deny-warnings --tsconfig tsconfig.json .",
+    "fmt": "../../node_modules/.bin/oxfmt -c ../../.oxfmtrc.json .",
+    "verify": "npm run fmt -- --check && npm run lint && npm run check"
+  },
+  "dependencies": {
+    "ajv": "^8.20.0"
+  },
+  "argus": {
+    "name": "terminals",
+    "core": "^0.2.0",
+    "updated": "2026-11-24"
+  }
+}

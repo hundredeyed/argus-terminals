@@ -1,0 +1,647 @@
+// The ACP agents of the terminals module (modules/terminals/agents.ts) against a local host: each agent's terminal is
+// a child process running the module's own script, with test/fake-acp.ts as the agent. What is tested is what the
+// module promises: a conversation, permissions, a restart of the server that loses nothing (a new Agents over the
+// same files), a resumed agent, and the routes' refusals against the fake herdr-core.
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import type { ChildProcessWithoutNullStreams } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+import { afterEach, test } from 'node:test'
+
+import type { FastifyInstance } from 'fastify'
+
+import { buildServer } from '../../../src/server.ts'
+import { TOKEN, auth, testConfig, within } from '../../../test/helpers.ts'
+import { Agents } from '../agents.ts'
+import type { AgentEvent, AgentHost, Entry, TerminalFacts } from '../agents.ts'
+import type { Attachment } from '../streams.ts'
+import { fakeHc } from './fake-hc.ts'
+import type { FakeHc } from './fake-hc.ts'
+
+const TMP = path.join(import.meta.dirname, '.tmp')
+const FAKE = path.join(import.meta.dirname, 'fake-acp.ts')
+const WAIT_MS = 5000
+const quiet = { warn: () => undefined }
+
+const killGroup = (pid: number) => {
+  try {
+    process.kill(-pid, 'SIGTERM')
+  } catch {
+    // Already gone.
+  }
+}
+
+interface Running {
+  child: ChildProcessWithoutNullStreams
+  facts: TerminalFacts
+}
+
+// Terminals as child processes: what herdr-core does for the module, minus the terminal itself.
+function localHost(root: string): AgentHost & { children: Map<string, Running> } {
+  const children = new Map<string, Running>()
+  let next = 0
+  return {
+    children,
+    run: async ({ argv, cwd, env, name, labels }) => {
+      next += 1
+      const address = `t${String(next)}`
+      const [program = '', ...rest] = argv
+      // Its own process group, as a terminal's: the script ends the group when the agent is done.
+      const child = spawn(program, rest, { cwd, env: { ...process.env, ...env, FAKE_ACP_DIR: root }, detached: true })
+      const running: Running = { child, facts: { address, state: 'live', cwd, name, labels } }
+      child.on('exit', () => {
+        running.facts.state = 'finished'
+      })
+      children.set(address, running)
+      return address
+    },
+    attach: async (terminal) => {
+      const running = children.get(terminal)
+      if (running === undefined) throw new Error(`no terminal ${terminal}`)
+      const chunks: Uint8Array[] = []
+      const waiting: ((result: IteratorResult<Uint8Array>) => void)[] = []
+      let ended = running.facts.state !== 'live'
+      const push = (chunk: Uint8Array) => {
+        const wake = waiting.shift()
+        if (wake === undefined) chunks.push(chunk)
+        else wake({ value: chunk, done: false })
+      }
+      const end = () => {
+        ended = true
+        for (const wake of waiting.splice(0)) wake({ value: undefined, done: true })
+      }
+      running.child.stdout.on('data', push)
+      running.child.once('exit', end)
+      const attachment: Attachment = {
+        terminal: running.facts,
+        output: {
+          [Symbol.asyncIterator]: () => ({
+            next: () => {
+              const chunk = chunks.shift()
+              if (chunk !== undefined) return Promise.resolve({ value: chunk, done: false })
+              if (ended) return Promise.resolve({ value: undefined, done: true })
+              return new Promise((resolve) => waiting.push(resolve))
+            },
+          }),
+        },
+        ended: Promise.resolve(null),
+        write: (input) => {
+          if (running.child.stdin.writable) running.child.stdin.write(input)
+        },
+        resize: () => undefined,
+        focus: () => undefined,
+        close: () => {
+          running.child.stdout.off('data', push)
+          end()
+        },
+      }
+      return attachment
+    },
+    read: async (file, _on, from) => {
+      if (!fs.existsSync(file)) return []
+      const lines = fs.readFileSync(file, 'utf8').split('\n')
+      lines.pop()
+      return lines.slice(from - 1)
+    },
+    home: async () => root,
+    terminals: async () => [...children.values()].map((r) => r.facts),
+    get: async (terminal) => children.get(terminal)?.facts ?? null,
+    kill: async (terminal) => {
+      const pid = children.get(terminal)?.child.pid
+      if (pid !== undefined) killGroup(pid)
+    },
+    remove: async (terminal) => {
+      children.delete(terminal)
+    },
+    label: async (terminal, labels) => {
+      const running = children.get(terminal)
+      if (running === undefined) throw new Error(`no terminal ${terminal}`)
+      running.facts.labels = { ...running.facts.labels, ...labels }
+    },
+  }
+}
+
+const hosts = new Set<ReturnType<typeof localHost>>()
+const managers = new Set<Agents>()
+afterEach(() => {
+  for (const agents of managers) agents.close()
+  managers.clear()
+  for (const host of hosts)
+    for (const { child } of host.children.values()) if (child.pid !== undefined) killGroup(child.pid)
+  hosts.clear()
+})
+
+function setup(): { host: ReturnType<typeof localHost>; root: string; agents: () => Agents } {
+  fs.mkdirSync(TMP, { recursive: true })
+  const root = fs.mkdtempSync(path.join(TMP, 'agents-'))
+  const host = localHost(root)
+  hosts.add(host)
+  // A new Agents over the same host is what a restarted server is.
+  const agents = () => {
+    const made = new Agents(
+      host,
+      {
+        fake: { argv: [process.execPath, FAKE] },
+        plain: { argv: [process.execPath, FAKE], env: { FAKE_ACP_PLAIN: '1' } },
+      },
+      quiet,
+    )
+    managers.add(made)
+    return made
+  }
+  return { host, root, agents }
+}
+
+async function until(check: () => boolean | Promise<boolean>, what: string): Promise<void> {
+  await within(
+    (async () => {
+      while (!(await check())) await new Promise((resolve) => setTimeout(resolve, 20))
+    })(),
+    WAIT_MS,
+    what,
+  )
+}
+
+const entriesOf = async (agents: Agents, id: string): Promise<Entry[]> => (await agents.get(id)).entries
+const lastTurn = async (agents: Agents, id: string): Promise<string | undefined> => {
+  const last = (await entriesOf(agents, id)).at(-1)
+  return last?.kind === 'turn' ? last.stopReason : undefined
+}
+
+test('an agent opens a session, answers a prompt and ends its turn, with events on the way', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const events: AgentEvent[] = []
+  manager.subscribe((event) => events.push(event))
+  const started = await manager.start({ kind: 'fake', cwd: root, name: 'echo' })
+  assert.equal(started.state, 'live')
+  assert.match(started.sessionId ?? '', /^s\d+$/)
+  assert.deepEqual(
+    started.modes.map((m) => m.id),
+    ['default', 'auto'],
+  )
+  manager.prompt(started.id, 'hello')
+  await until(async () => (await lastTurn(manager, started.id)) === 'end_turn', 'the turn ended')
+  assert.deepEqual(await entriesOf(manager, started.id), [
+    { kind: 'user', text: 'hello' },
+    { kind: 'agent', text: 'echo: hello' },
+    { kind: 'turn', stopReason: 'end_turn' },
+  ])
+  const { agent } = await manager.get(started.id)
+  assert.equal(agent.busy, false)
+  assert.deepEqual(agent.usage, { used: 10, size: 1000 })
+  assert.ok(events.some((e) => e.type === 'append' && e.text === 'hello'))
+  assert.ok(events.some((e) => e.type === 'entry' && e.entry.kind === 'turn'))
+})
+
+test('a second prompt during a turn is refused by an agent that takes no steering', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id, steering } = await manager.start({ kind: 'plain', cwd: root })
+  assert.equal(steering, false)
+  manager.prompt(id, 'slow')
+  assert.throws(() => manager.prompt(id, 'again'), { code: 'TERMINALS_AGENT_BUSY' })
+  manager.cancel(id)
+  await until(async () => (await lastTurn(manager, id)) === 'cancelled', 'the turn was cancelled')
+})
+
+test('a prompt during a turn goes into that turn of an agent that takes steering; its entry comes once taken', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id, steering } = await manager.start({ kind: 'fake', cwd: root })
+  assert.equal(steering, true)
+  manager.prompt(id, 'slow')
+  await until(async () => (await entriesOf(manager, id)).length === 2, 'the turn brought its first words')
+  const during = manager.prompt(id, 'look at this instead')
+  assert.equal(during.busy, true)
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
+  const expected: Entry[] = [
+    { kind: 'user', text: 'slow' },
+    { kind: 'agent', text: 'working' },
+    { kind: 'user', text: 'look at this instead' },
+    { kind: 'agent', text: 'steered: look at this instead' },
+    { kind: 'turn', stopReason: 'end_turn' },
+  ]
+  assert.deepEqual(await entriesOf(manager, id), expected)
+  assert.equal((await manager.get(id)).agent.busy, false)
+  // The same from the files, as after a restart; and the next prompt is a turn of its own.
+  const again = agents()
+  await again.recover()
+  assert.deepEqual(await entriesOf(again, id), expected)
+  again.prompt(id, 'after')
+  await until(async () => (await entriesOf(again, id)).length === 8, 'the next turn ended')
+  assert.deepEqual((await entriesOf(again, id)).slice(5), [
+    { kind: 'user', text: 'after' },
+    { kind: 'agent', text: 'echo: after' },
+    { kind: 'turn', stopReason: 'end_turn' },
+  ])
+})
+
+test('a permission waits for its answer, and a restart of the server keeps it asked', async () => {
+  const { root, agents } = setup()
+  const first = agents()
+  const { id } = await first.start({ kind: 'fake', cwd: root, mode: 'auto' })
+  first.prompt(id, 'permission please')
+  await until(async () => (await first.get(id)).agent.pending.length === 1, 'the permission was asked')
+  first.close()
+
+  // The server comes back: the agent never stopped, and the files hold the question.
+  const second = agents()
+  await second.recover()
+  const { agent, entries } = await second.get(id)
+  assert.equal(agent.mode, 'auto')
+  assert.equal(agent.busy, true)
+  assert.deepEqual(
+    agent.pending.map((p) => [p.request, p.title, p.options.map((o) => o.optionId)]),
+    [['#901', 'Write probe.txt', ['allow', 'reject']]],
+  )
+  assert.deepEqual(
+    entries.map((e) => e.kind),
+    ['user', 'tool'],
+  )
+  assert.throws(() => second.decide(id, '#901', 'maybe'), { code: 'TERMINALS_PERMISSION_OPTION' })
+  second.decide(id, '#901', 'allow')
+  await until(async () => (await lastTurn(second, id)) === 'end_turn', 'the turn ended')
+  const after = await entriesOf(second, id)
+  assert.deepEqual(after.at(1), {
+    kind: 'tool',
+    id: 'tc1',
+    title: 'Write probe.txt',
+    tool: 'edit',
+    status: 'completed',
+  })
+  assert.deepEqual(after.at(2), { kind: 'agent', text: 'wrote it' })
+})
+
+test('a request the client does not offer is refused, and the turn goes on', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'fake', cwd: root })
+  manager.prompt(id, 'fs')
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
+  assert.deepEqual((await entriesOf(manager, id)).at(1), { kind: 'agent', text: 'no fs' })
+})
+
+test('an agent that died in its turn is resumed: history once, the lost turn marked, the session goes on', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'fake', cwd: root })
+  manager.prompt(id, 'one')
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the first turn ended')
+  manager.prompt(id, 'die')
+  await until(async () => (await manager.get(id)).agent.state === 'finished', 'the agent ended')
+  assert.throws(() => manager.prompt(id, 'more'), { code: 'TERMINALS_AGENT_ENDED' })
+
+  const resumed = await manager.resume(id)
+  assert.equal(resumed.state, 'live')
+  manager.prompt(id, 'again')
+  await until(async () => (await entriesOf(manager, id)).length === 8, 'the third turn ended')
+  const expected: Entry[] = [
+    { kind: 'user', text: 'one' },
+    { kind: 'agent', text: 'echo: one' },
+    { kind: 'turn', stopReason: 'end_turn' },
+    { kind: 'user', text: 'die' },
+    { kind: 'turn', stopReason: 'interrupted' },
+    { kind: 'user', text: 'again' },
+    { kind: 'agent', text: 'echo: again' },
+    { kind: 'turn', stopReason: 'end_turn' },
+  ]
+  assert.deepEqual(await entriesOf(manager, id), expected)
+
+  // And a server started after all that reads the same conversation from the files.
+  const later = agents()
+  await later.recover()
+  assert.deepEqual(await entriesOf(later, id), expected)
+})
+
+test('instructions join the system prompt, and stay with the agent when it is resumed', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'fake', cwd: root, instructions: 'Answer in a2ui blocks.' })
+  manager.prompt(id, 'instructions?')
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the first turn ended')
+  assert.deepEqual((await entriesOf(manager, id)).at(1), { kind: 'agent', text: 'append: Answer in a2ui blocks.' })
+  await manager.kill(id)
+  await until(async () => (await manager.get(id)).agent.state === 'finished', 'the agent ended')
+  await manager.resume(id)
+  manager.prompt(id, 'instructions again?')
+  await until(async () => (await entriesOf(manager, id)).length === 6, 'the second turn ended')
+  assert.deepEqual((await entriesOf(manager, id)).at(4), { kind: 'agent', text: 'append: Answer in a2ui blocks.' })
+})
+
+test('a search finds entries in every conversation, finished ones too, with the words around them', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const first = await manager.start({ kind: 'fake', cwd: root, name: 'first' })
+  manager.prompt(first.id, 'Миграция базы billing')
+  await until(async () => (await lastTurn(manager, first.id)) === 'end_turn', 'the first turn ended')
+  await manager.kill(first.id)
+  await until(async () => (await manager.get(first.id)).agent.state === 'finished', 'first ended')
+  const second = await manager.start({ kind: 'fake', cwd: root, name: 'second' })
+  manager.prompt(second.id, `${'x'.repeat(60)} the MIGRATION plan`)
+  await until(async () => (await lastTurn(manager, second.id)) === 'end_turn', 'the second turn ended')
+
+  // A server started afresh still finds the finished agent's words in its files.
+  const later = agents()
+  await later.recover()
+  const hits = await later.search('миграция')
+  assert.deepEqual(
+    hits.map((h) => [h.name, h.index, h.kind]),
+    [
+      ['first', 1, 'agent'],
+      ['first', 0, 'user'],
+    ],
+  )
+  const [plan] = await later.search('migration', 1)
+  assert.ok(plan !== undefined)
+  assert.equal(plan.name, 'second')
+  assert.ok(plan.text.startsWith('…'))
+  assert.match(plan.text, /MIGRATION plan/)
+})
+
+// The current value of one of an agent's settings.
+const current = (view: { options: unknown[] }, id: string) =>
+  (view.options as { id: string; currentValue: unknown }[]).find((o) => o.id === id)?.currentValue
+
+test('settings: options given at the start are set, and agent.option changes one', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const started = await manager.start({ kind: 'fake', cwd: root, options: { model: 'opus' } })
+  assert.equal(current(started, 'model'), 'opus')
+  assert.equal(current(started, 'effort'), 'high')
+  const changed = await manager.option(started.id, 'effort', 'max')
+  assert.equal(current(changed, 'effort'), 'max')
+  await assert.rejects(manager.option(started.id, 'nope', 'x'), { code: 'TERMINALS_AGENT_ERROR' })
+})
+
+test('a rename is announced, outlives a restart of the server, and names the terminal of a resumed agent', async () => {
+  const { root, agents, host } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'fake', cwd: root, name: 'first' })
+  const events: AgentEvent[] = []
+  manager.subscribe((event) => events.push(event))
+  const renamed = await manager.rename(id, 'billing migration')
+  assert.equal(renamed.name, 'billing migration')
+  assert.ok(events.some((e) => e.type === 'agent' && e.agent.name === 'billing migration'))
+  await assert.rejects(manager.rename('nobody', 'x'), { code: 'TERMINALS_AGENT_NOT_FOUND' })
+
+  const later = agents()
+  await later.recover()
+  assert.equal((await later.get(id)).agent.name, 'billing migration')
+
+  await later.kill(id)
+  await until(async () => (await later.get(id)).agent.state === 'finished', 'the agent ended')
+  await later.rename(id, 'billing, done')
+  await later.resume(id)
+  const terminal = (await later.get(id)).agent.terminal
+  assert.equal(host.children.get(terminal)?.facts.name, 'billing, done')
+  assert.equal((await later.get(id)).agent.name, 'billing, done')
+})
+
+test('pictures go with a prompt to an agent that takes them; the entry keeps their type and size', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id, images } = await manager.start({ kind: 'fake', cwd: root })
+  assert.equal(images, true)
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg=='
+  assert.throws(() => manager.prompt(id, ''), { code: 'TERMINALS_AGENT_EMPTY' })
+  manager.prompt(id, 'what is this?', [{ mimeType: 'image/png', data: png }])
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
+  const expected: Entry[] = [
+    { kind: 'user', text: 'what is this?', images: [{ mimeType: 'image/png', bytes: 70 }] },
+    { kind: 'agent', text: 'echo: [image/png]what is this?' },
+    { kind: 'turn', stopReason: 'end_turn' },
+  ]
+  assert.deepEqual(await entriesOf(manager, id), expected)
+  // Only a picture, no words.
+  manager.prompt(id, '', [{ mimeType: 'image/jpeg', data: png }])
+  await until(async () => (await entriesOf(manager, id)).length === 6, 'the second turn ended')
+  assert.deepEqual((await entriesOf(manager, id)).at(3), {
+    kind: 'user',
+    text: '',
+    images: [{ mimeType: 'image/jpeg', bytes: 70 }],
+  })
+
+  // Rebuilt from the files, as after a server restart: the same entries, and it still takes pictures.
+  const again = agents()
+  await again.recover()
+  const { agent, entries } = await again.get(id)
+  assert.equal(agent.images, true)
+  assert.deepEqual(entries.slice(0, 3), expected)
+})
+
+test('files go with a prompt as embedded resources; the entry keeps their name, type and size', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id, files } = await manager.start({ kind: 'fake', cwd: root })
+  assert.equal(files, true)
+  manager.prompt(
+    id,
+    'read these',
+    [],
+    [
+      { uri: 'file:///Users/me/notes%20today.md', mimeType: 'text/markdown', text: '# Привет' },
+      {
+        uri: 'file:///Users/me/spec.pdf',
+        mimeType: 'application/pdf',
+        data: Buffer.from('%PDF-1.7').toString('base64'),
+      },
+    ],
+  )
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
+  const expected: Entry[] = [
+    {
+      kind: 'user',
+      text: 'read these',
+      files: [
+        { name: 'notes today.md', mimeType: 'text/markdown', bytes: 14 },
+        { name: 'spec.pdf', mimeType: 'application/pdf', bytes: 8 },
+      ],
+    },
+    {
+      kind: 'agent',
+      text: 'echo: [file:///Users/me/notes%20today.md: # Привет][file:///Users/me/spec.pdf: 8 bytes]read these',
+    },
+    { kind: 'turn', stopReason: 'end_turn' },
+  ]
+  assert.deepEqual(await entriesOf(manager, id), expected)
+  const again = agents()
+  await again.recover()
+  assert.deepEqual((await again.get(id)).entries, expected)
+})
+
+test('an agent that takes neither pictures nor files refuses them', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const plain = await manager.start({ kind: 'plain', cwd: root })
+  assert.equal(plain.images, false)
+  assert.equal(plain.files, false)
+  assert.throws(() => manager.prompt(plain.id, 'x', [{ mimeType: 'image/png', data: 'AA==' }]), {
+    code: 'TERMINALS_AGENT_NO_IMAGES',
+  })
+  assert.throws(
+    () => manager.prompt(plain.id, 'x', [], [{ uri: 'file:///a.txt', mimeType: 'text/plain', text: 'a' }]),
+    {
+      code: 'TERMINALS_AGENT_NO_FILES',
+    },
+  )
+})
+
+// Entries as JSON gives them, the tools' input left out.
+const withoutInput = (entries: Entry[]): unknown =>
+  JSON.parse(JSON.stringify(entries.map((e) => (e.kind === 'tool' ? { ...e, input: undefined } : e))))
+
+test("a subagent: its calls and words carry its Agent call, apart from the agent's words; listed while at work", async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'fake', cwd: root })
+  manager.prompt(id, 'subagent')
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
+  const expected = [
+    { kind: 'user', text: 'subagent' },
+    { kind: 'agent', text: 'sending an explorer' },
+    {
+      kind: 'tool',
+      id: 'tcA',
+      title: 'look around',
+      name: 'Agent',
+      subagent: 'Explore',
+      tool: 'think',
+      status: 'completed',
+    },
+    {
+      kind: 'tool',
+      id: 'tcB',
+      title: 'grep Invoice',
+      name: 'Grep',
+      parent: 'tcA',
+      tool: 'search',
+      status: 'completed',
+    },
+    { kind: 'agent', text: 'found 3 places', parent: 'tcA' },
+    { kind: 'agent', text: ' (waiting)done' },
+    { kind: 'turn', stopReason: 'end_turn' },
+  ]
+  assert.deepEqual(withoutInput(await entriesOf(manager, id)), expected)
+  assert.deepEqual((await manager.get(id)).agent.subagents, [])
+  // The same from the files, as after a restart.
+  const again = agents()
+  await again.recover()
+  assert.deepEqual(withoutInput(await entriesOf(again, id)), expected)
+
+  // At work: listed; a cancelled turn leaves none.
+  again.prompt(id, 'subagent slow')
+  await until(async () => (await again.get(id)).agent.subagents.length === 1, 'the subagent at work')
+  assert.deepEqual((await again.get(id)).agent.subagents, [
+    { id: 'tcA', type: 'Explore', title: 'look around', status: 'in_progress' },
+  ])
+  again.cancel(id)
+  await until(async () => (await lastTurn(again, id)) === 'cancelled', 'the turn cancelled')
+  assert.deepEqual((await again.get(id)).agent.subagents, [])
+})
+
+test("a tool call's picture is kept out of its entry, which says its type and size; agent.image gives it", async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'fake', cwd: root })
+  manager.prompt(id, 'screenshot')
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg=='
+  const check = async (from: Agents) => {
+    const entries = await entriesOf(from, id)
+    assert.deepEqual(entries[1], {
+      kind: 'tool',
+      id: 'tcS',
+      title: 'Read shot.png',
+      name: 'Read',
+      tool: 'read',
+      status: 'completed',
+      content: [
+        { type: 'content', content: { type: 'text', text: 'a picture' } },
+        { type: 'content', content: { type: 'image', mimeType: 'image/png', bytes: 70 } },
+      ],
+      images: [{ mimeType: 'image/png', bytes: 70 }],
+    })
+    assert.ok(!JSON.stringify(entries).includes(png))
+    assert.deepEqual(await from.image(id, 1, 0), { mimeType: 'image/png', data: png })
+    await assert.rejects(from.image(id, 1, 1), { code: 'TERMINALS_IMAGE_NOT_FOUND' })
+    await assert.rejects(from.image(id, 0, 0), { code: 'TERMINALS_IMAGE_NOT_FOUND' })
+  }
+  await check(manager)
+  // The same from the files, as after a restart.
+  const again = agents()
+  await again.recover()
+  await check(again)
+})
+
+test('commands: the slash commands the agent announces, with their hints', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const started = await manager.start({ kind: 'fake', cwd: root })
+  await until(async () => (await manager.get(started.id)).agent.commands.length > 0, 'the commands')
+  assert.deepEqual((await manager.get(started.id)).agent.commands, [
+    { name: 'compact', description: 'Clear the history but keep a summary', hint: 'what to keep' },
+    { name: 'review', description: 'Review the changes' },
+  ])
+  // Rebuilt from the files, as after a server restart.
+  const again = agents()
+  await again.recover()
+  assert.equal((await again.get(started.id)).agent.commands.length, 2)
+})
+
+test('the routes: the kinds, and refusals in Fastify’s shape', async () => {
+  fs.mkdirSync(TMP, { recursive: true })
+  const fake: FakeHc = await fakeHc(path.join(fs.mkdtempSync(path.join(TMP, 'hc-')), 'hc.sock'))
+  const app: FastifyInstance = await buildServer({
+    config: testConfig({
+      modulesDir: path.join(import.meta.dirname, '..', '..'),
+      modules: {
+        hello: { enabled: false, settings: {} },
+        notes: { enabled: false, settings: {} },
+        terminals: { enabled: true, settings: { socket: fake.socket, reconnectMs: 100 } },
+      },
+    }),
+    token: TOKEN,
+  })
+  try {
+    const post = (method: string, payload: Record<string, unknown>) =>
+      app.inject({ method: 'POST', url: `/api/terminals/${method}`, headers: auth, payload })
+    const list = await post('agent.list', {})
+    assert.equal(list.statusCode, 200)
+    assert.deepEqual(list.json(), { agents: [], kinds: ['claude', 'codex'] })
+    const missing = await post('agent.get', { agent: 'nobody' })
+    assert.equal(missing.statusCode, 404)
+    assert.deepEqual(missing.json(), {
+      statusCode: 404,
+      code: 'TERMINALS_AGENT_NOT_FOUND',
+      error: 'Not Found',
+      message: 'no agent "nobody"',
+    })
+    const kind = await post('agent.start', { kind: 'nope', cwd: '/tmp' })
+    assert.equal(kind.statusCode, 400)
+    assert.equal(kind.json().code, 'TERMINALS_AGENT_KIND')
+    const empty = await post('agent.prompt', { agent: 'a', text: '' })
+    assert.equal(empty.statusCode, 400)
+    assert.equal(empty.json().code, 'TERMINALS_AGENT_EMPTY')
+    // A screenshot is larger than Fastify's 1 MB a body may have by default: it reaches the agents.
+    const big = await post('agent.prompt', {
+      agent: 'nobody',
+      text: '',
+      images: [{ mimeType: 'image/png', data: 'A'.repeat(4 << 20) }],
+    })
+    assert.equal(big.statusCode, 404)
+    const gif = await post('agent.prompt', {
+      agent: 'nobody',
+      text: 'x',
+      images: [{ mimeType: 'image/bmp', data: 'A' }],
+    })
+    assert.equal(gif.statusCode, 400)
+    const picture = await post('agent.image', { agent: 'nobody', index: 0 })
+    assert.equal(picture.statusCode, 404)
+    assert.equal(picture.json().code, 'TERMINALS_AGENT_NOT_FOUND')
+  } finally {
+    await app.close()
+    await fake.close()
+  }
+})

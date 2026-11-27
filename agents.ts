@@ -1,0 +1,1351 @@
+// Agents that speak ACP (the Agent Client Protocol: JSON-RPC 2.0, one message per line, on the agent's stdin and
+// stdout), kept alive by herdr-core. Each agent runs in a terminal of its own, through a small shell script: the
+// terminal is put in raw mode, so it passes bytes unchanged, and both directions are copied to files beside the agent
+// (`in.jsonl`, what was sent to it; `out.jsonl`, what it wrote). The module writes to the agent through an attach and
+// reads its messages from `out.jsonl` (file.read), using the attach's output only as the signal that something came.
+// Everything this module knows about an agent is rebuilt from those two files, so a restart of the Argus server
+// loses nothing: the agent kept running in herdr-core, and the files hold every message, answered or not.
+import { randomBytes } from 'node:crypto'
+
+import type { Attachment } from './streams.ts'
+
+type Json = Record<string, unknown>
+
+const isJson = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+// One of ACP's availableCommands: {name, description, input: {hint} | null}.
+function command(raw: Json): Command | undefined {
+  const name = text(raw.name)
+  if (name === undefined) return undefined
+  const hint = isJson(raw.input) ? text(raw.input.hint) : undefined
+  return { name, description: text(raw.description) ?? '', ...(hint === undefined ? {} : { hint }) }
+}
+const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
+
+/** How to start one kind of agent: an ACP adapter's command line and its environment. */
+export interface Adapter {
+  argv: string[]
+  env?: Record<string, string>
+}
+
+/** A terminal as herdr-core describes it, the facts this module reads. */
+export interface TerminalFacts {
+  address: string
+  state: string
+  cwd?: string
+  name?: string | null
+  labels?: Record<string, string>
+}
+
+/** What the agents need from herdr-core; the module's own calls in production, a fake in the tests. */
+export interface AgentHost {
+  run(params: {
+    argv: string[]
+    cwd: string
+    env: Record<string, string>
+    on?: string
+    name: string
+    labels: Record<string, string>
+  }): Promise<string>
+  attach(terminal: string): Promise<Attachment>
+  // The complete lines of a file from line `from` (1-based) on; none when the file is not there yet.
+  read(file: string, on: string | undefined, from: number): Promise<string[]>
+  home(on: string | undefined): Promise<string>
+  terminals(): Promise<TerminalFacts[]>
+  get(terminal: string): Promise<TerminalFacts | null>
+  kill(terminal: string): Promise<void>
+  remove(terminal: string): Promise<void>
+  // Sets labels on a terminal, the ones not given kept.
+  label(terminal: string, labels: Record<string, string>): Promise<void>
+}
+
+/** An error with the status and code the routes answer with. */
+export class AgentError extends Error {
+  readonly statusCode: number
+  readonly code: string
+
+  constructor(statusCode: number, code: string, message: string) {
+    super(message)
+    this.statusCode = statusCode
+    this.code = code
+  }
+}
+
+const notFound = (id: string) => new AgentError(404, 'TERMINALS_AGENT_NOT_FOUND', `no agent "${id}"`)
+
+// Labels on an agent's terminal: what finds it again after a restart.
+const LABEL_ID = 'argus.agent'
+const LABEL_KIND = 'argus.kind'
+const LABEL_DIR = 'argus.dir'
+// The agent's name when it was renamed: herdr-core cannot rename a terminal, so the name a restart finds is kept here.
+const LABEL_NAME = 'argus.name'
+
+// Variables a terminal may inherit that make an agent act on someone else's session (a Rex pane, a herdr pane, the
+// Claude Code that started the server). They are removed before the adapter starts.
+const SCRUB = '^(REX_|HERDR_|CLAUDECODE$|CLAUDE_CODE_ENTRYPOINT$)'
+
+// The script each agent's terminal runs: $1 is its folder, the rest the adapter's command line. Raw mode keeps the
+// terminal from echoing or changing bytes; tee copies each direction to its file as it passes. The input side runs in
+// the background into a FIFO the agent reads (its stdin given explicitly, which a background command would otherwise
+// lose); the agent and the output side run in the foreground, so the script ends when the agent does, and then ends
+// the input tee, which would otherwise wait for a key forever. (`wait` cannot do this: the shell waits for a whole
+// background pipeline, the blocked tee included.)
+const SCRIPT = [
+  'd=$1; shift',
+  'mkdir -p "$d" || exit 1',
+  'stty raw -echo 2>/dev/null',
+  `for v in $(env | cut -d= -f1 | grep -E '${SCRUB}'); do unset "$v"; done`,
+  'rm -f "$d/in.fifo" && mkfifo "$d/in.fifo" || exit 1',
+  'exec 3<&0',
+  'tee -a "$d/in.jsonl" <&3 >"$d/in.fifo" &',
+  't=$!',
+  '"$@" <"$d/in.fifo" 2>>"$d/err.log" | tee -a "$d/out.jsonl"',
+  'kill "$t" 2>/dev/null',
+  'rm -f "$d/in.fifo"',
+].join('\n')
+
+/** A permission the agent asked for and nobody answered yet. */
+interface Permission {
+  request: string
+  toolCallId?: string
+  title?: string
+  options: { optionId: string; name: string; kind: string }[]
+}
+
+/** A picture sent with a prompt, as the entries keep it: its type and size, not its bytes. */
+interface ImageInfo {
+  mimeType: string
+  bytes: number
+}
+
+/** A picture to send with a prompt (an ACP image content block): its type and its bytes in base64. */
+export interface PromptImage {
+  mimeType: string
+  data: string
+}
+
+/** A file sent with a prompt, as the entries keep it: its name, type and size, not its contents. */
+interface FileInfo {
+  name: string
+  mimeType: string
+  bytes: number
+}
+
+/**
+ * A file to send with a prompt (an ACP embedded resource): where it came from (uri), its type, and its contents as
+ * text or as bytes in base64. The adapter decides what the model sees (Claude's: text into the context, a pdf as a
+ * document, a picture as one; nothing for other types).
+ */
+export type PromptFile = { uri: string; mimeType: string } & ({ text: string } | { data: string })
+
+// A prompt as sent: its words and the pictures and files with them.
+interface Prompt {
+  text: string
+  images: ImageInfo[]
+  files: FileInfo[]
+}
+
+/** One line of the conversation, as a client shows it. */
+export type Entry =
+  | { kind: 'user'; text: string; images?: ImageInfo[]; files?: FileInfo[] }
+  // parent: the Agent (Task) call of the subagent that wrote it; none for the agent itself.
+  | { kind: 'agent'; text: string; parent?: string }
+  | { kind: 'thought'; text: string; parent?: string }
+  | {
+      kind: 'tool'
+      id: string
+      title: string
+      // The tool's own name (Bash, Edit, Agent...), as Claude's adapter gives it; tool is the ACP kind.
+      name?: string
+      parent?: string
+      // An Agent (Task) call: the kind of subagent it started (Explore, Plan, general-purpose...).
+      subagent?: string
+      // The pictures the call gave (a screenshot it read): their type and size; the bytes come from agent.image.
+      images?: ImageInfo[]
+      tool?: string
+      status?: string
+      content?: unknown[]
+      locations?: unknown[]
+      input?: unknown
+    }
+  | { kind: 'turn'; stopReason: string }
+
+/** An agent as the routes and the events describe it. */
+export interface AgentView {
+  id: string
+  name: string
+  kind: string
+  cwd: string
+  on?: string
+  terminal: string
+  state: 'starting' | 'live' | 'finished'
+  busy: boolean
+  // The agent takes pictures with a prompt (ACP promptCapabilities.image).
+  images: boolean
+  // The agent takes files embedded in a prompt (ACP promptCapabilities.embeddedContext).
+  files: boolean
+  // The agent takes a prompt while its turn is on, into that turn (the _session/steering extension).
+  steering: boolean
+  sessionId?: string
+  title?: string
+  mode?: string
+  modes: { id: string; name: string }[]
+  // The agent's session settings (ACP configOptions): model, effort, mode, ... each with its current value and choices.
+  options: unknown[]
+  // The agent's slash commands (ACP available_commands_update): what a prompt starting with /name runs.
+  commands: Command[]
+  // The subagents at work while a turn is on: their Agent calls not yet done.
+  subagents: Subagent[]
+  plan?: unknown[]
+  usage?: Json
+  pending: Permission[]
+  entries: number
+  error?: string
+  updated: number
+}
+
+/** A subagent at work: the Agent (Task) call that started it, its kind, and what it was asked (the call's title). */
+interface Subagent {
+  id: string
+  type: string
+  title: string
+  status: string
+}
+
+interface Command {
+  name: string
+  description: string
+  // What the command takes after its name, when it takes something.
+  hint?: string
+}
+
+export type AgentEvent =
+  | { type: 'agent'; agent: AgentView }
+  | { type: 'entry'; agent: string; index: number; entry: Entry }
+  | { type: 'append'; agent: string; index: number; text: string }
+  | { type: 'removed'; agent: string }
+
+interface Waiter {
+  resolve: (result: unknown) => void
+  reject: (err: Error) => void
+}
+
+interface Logger {
+  warn(obj: object, msg: string): void
+}
+
+// The request that puts a prompt into the running turn (Claude's adapter says it takes it in initialize, _meta.steering).
+const STEERING = '_session/steering'
+
+// How long the module waits for the agent to answer initialize, session/new and the like.
+const SETUP_MS = 120_000
+
+class Agent {
+  readonly id: string
+  readonly kind: string
+  name: string
+  cwd: string
+  on: string | undefined
+  dir: string
+  terminal: string
+  state: AgentView['state']
+  busy = false
+  images = false
+  files = false
+  steering = false
+  sessionId: string | undefined
+  title: string | undefined
+  mode: string | undefined
+  modes: AgentView['modes'] = []
+  options: unknown[] = []
+  commands: Command[] = []
+  plan: unknown[] | undefined
+  usage: Json | undefined
+  error: string | undefined
+  updated = Date.now()
+  readonly entries: Entry[] = []
+  readonly pending = new Map<string, Permission>()
+
+  readonly #host: AgentHost
+  readonly #emit: (event: AgentEvent) => void
+  readonly #log: Logger
+  // Every request this side sent, by id, in the order sent: read back from in.jsonl after a restart.
+  readonly #requests = new Map<string, { method: string; params: Json }>()
+  // The agent's requests this side answered, by id.
+  readonly #answered = new Set<string>()
+  readonly #waiters = new Map<string, Waiter>()
+  readonly #tools = new Map<string, number>()
+  // The pictures tool calls gave, by the entry's index: kept out of the entries, which go out with every event.
+  readonly #images = new Map<number, PromptImage[]>()
+  // The last entry of the agent ('') and of each subagent (by its Agent call): where their next words go.
+  readonly #lastOf = new Map<string, number>()
+  // The agent's requests that came while nothing was attached: refused once the attach is up.
+  readonly #owed = new Map<string, string>()
+  #run = randomBytes(4).toString('hex')
+  #seq = 0
+  #lines = 0 // lines of out.jsonl handled
+  #loaded = false
+  #reading: Promise<void> = Promise.resolve()
+  #attachment: Attachment | undefined
+  #timers = new Set<NodeJS.Timeout>()
+  #closed = false
+
+  /** A new agent: its files are empty, there is nothing to load. */
+  fresh(): this {
+    this.#loaded = true
+    return this
+  }
+  // While the agent replays a loaded session (session/load), its updates are history already shown: skipped.
+  #skipUntil: string | undefined
+  // The prompts sent, in order, and how many are placed in the entries; turns ended.
+  #prompts: Prompt[] = []
+  #placed = 0
+  #turns = 0
+  #replaying = false
+
+  constructor(
+    host: AgentHost,
+    emit: (event: AgentEvent) => void,
+    log: Logger,
+    init: {
+      id: string
+      kind: string
+      name: string
+      cwd: string
+      dir: string
+      terminal: string
+      state: AgentView['state']
+    },
+  ) {
+    this.#host = host
+    this.#emit = emit
+    this.#log = log
+    this.id = init.id
+    this.kind = init.kind
+    this.name = init.name
+    this.cwd = init.cwd
+    this.dir = init.dir
+    this.terminal = init.terminal
+    this.on = machineOf(init.terminal)
+    this.state = init.state
+  }
+
+  view(): AgentView {
+    return {
+      id: this.id,
+      name: this.name,
+      kind: this.kind,
+      cwd: this.cwd,
+      ...(this.on !== undefined && { on: this.on }),
+      terminal: this.terminal,
+      state: this.state,
+      busy: this.busy,
+      images: this.images,
+      files: this.files,
+      steering: this.steering,
+      ...(this.sessionId !== undefined && { sessionId: this.sessionId }),
+      ...(this.title !== undefined && { title: this.title }),
+      ...(this.mode !== undefined && { mode: this.mode }),
+      modes: this.modes,
+      options: this.options,
+      commands: this.commands,
+      subagents: this.#subagents(),
+      ...(this.plan !== undefined && { plan: this.plan }),
+      ...(this.usage !== undefined && { usage: this.usage }),
+      pending: [...this.pending.values()],
+      entries: this.entries.length,
+      ...(this.error !== undefined && { error: this.error }),
+      updated: this.updated,
+    }
+  }
+
+  rename(name: string): void {
+    this.name = name
+    this.#changed()
+  }
+
+  // The Agent calls of the turn that is on, not done yet; none between turns (a cancelled turn leaves calls open).
+  #subagents(): Subagent[] {
+    if (!this.busy) return []
+    return this.entries.flatMap((entry) =>
+      entry.kind === 'tool' && entry.subagent !== undefined && entry.status !== 'completed' && entry.status !== 'failed'
+        ? [{ id: entry.id, type: entry.subagent, title: entry.title, status: entry.status ?? 'pending' }]
+        : [],
+    )
+  }
+
+  #changed(): void {
+    this.updated = Date.now()
+    if (!this.#replaying) this.#emit({ type: 'agent', agent: this.view() })
+  }
+
+  // MARK: Files
+
+  /** Reads both files from the start: what was sent, then everything the agent wrote, once. */
+  async load(): Promise<void> {
+    if (this.#loaded) return
+    this.#loaded = true
+    const sent = await this.#host.read(`${this.dir}/in.jsonl`, this.on, 1)
+    for (const line of sent) {
+      const message = parse(line)
+      if (message === undefined) continue
+      const id = idOf(message)
+      const method = text(message.method)
+      if (id !== undefined && method !== undefined) {
+        this.#requests.set(id, { method, params: isJson(message.params) ? message.params : {} })
+        if (method === 'session/prompt') this.#prompts.push(promptOf(message.params))
+      } else if (id !== undefined) {
+        this.#answered.add(id)
+      }
+    }
+    this.#replaying = true
+    try {
+      await this.#readOut()
+    } finally {
+      this.#replaying = false
+    }
+    // A prompt whose turn has brought nothing yet, and whether a turn is still on.
+    while (this.#placed < this.#prompts.length && this.#placed <= this.#turns) this.#place()
+    this.busy = this.state !== 'finished' && this.#prompts.length > this.#turns
+  }
+
+  /** Reads what the agent wrote since the last read; reads run one after another. */
+  readMore(): Promise<void> {
+    this.#reading = this.#reading.then(
+      () => this.#readOut(),
+      () => this.#readOut(),
+    )
+    return this.#reading.catch((err: unknown) => {
+      this.#log.warn({ err, agent: this.id }, 'reading an agent failed')
+    })
+  }
+
+  async #readOut(): Promise<void> {
+    for (;;) {
+      const lines = await this.#host.read(`${this.dir}/out.jsonl`, this.on, this.#lines + 1)
+      if (lines.length === 0) return
+      for (const line of lines) {
+        this.#lines += 1
+        const message = parse(line)
+        if (message !== undefined) this.#handle(message)
+      }
+    }
+  }
+
+  // tee writes the file and the terminal one after the other, so a signal can come before the line is in the file:
+  // read now, and again a little later.
+  #signal(): void {
+    void this.readMore()
+    for (const ms of [150, 1000]) {
+      const timer = setTimeout(() => {
+        this.#timers.delete(timer)
+        void this.readMore()
+      }, ms)
+      this.#timers.add(timer)
+    }
+  }
+
+  // MARK: The terminal
+
+  /** Attaches to the agent's terminal: its output wakes the reader, its input is the agent's stdin. */
+  async connect(): Promise<void> {
+    const attachment = await this.#host.attach(this.terminal)
+    this.#attachment = attachment
+    for (const [id, method] of this.#owed) this.#refuse(id, -32601, `${method} is not supported by this client`)
+    this.#owed.clear()
+    void (async () => {
+      for await (const chunk of attachment.output) {
+        if (chunk.length > 0) this.#signal()
+      }
+      if (this.#attachment === attachment) this.#attachment = undefined
+      if (!this.#closed) await this.#lost()
+    })()
+    // Lines written while nobody listened.
+    await this.readMore()
+  }
+
+  // The attach ended: the agent exited, or herdr-core went away (then try again).
+  async #lost(): Promise<void> {
+    await this.readMore()
+    const facts = await this.#host.get(this.terminal).catch(() => undefined)
+    if (facts === undefined) {
+      const timer = setTimeout(() => {
+        this.#timers.delete(timer)
+        if (!this.#closed) this.connect().catch(() => this.#lost())
+      }, 2000)
+      this.#timers.add(timer)
+      return
+    }
+    if (facts?.state !== 'live') this.#finished('the agent exited')
+    else await this.connect().catch(() => undefined)
+  }
+
+  #finished(reason: string): void {
+    this.state = 'finished'
+    this.busy = false
+    this.pending.clear()
+    for (const [id, waiter] of this.#waiters) {
+      this.#waiters.delete(id)
+      waiter.reject(new AgentError(409, 'TERMINALS_AGENT_ENDED', reason))
+    }
+    this.#changed()
+  }
+
+  #write(message: Json): void {
+    if (this.#attachment === undefined || this.state === 'finished')
+      throw new AgentError(409, 'TERMINALS_AGENT_ENDED', `agent "${this.id}" is not running`)
+    this.#attachment.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
+  }
+
+  /** Sends a request; the answer settles the promise. */
+  request(method: string, params: Json, ms = SETUP_MS): Promise<unknown> {
+    this.#seq += 1
+    const id = `${this.#run}.${String(this.#seq)}`
+    this.#requests.set(id, { method, params })
+    const { promise, resolve, reject } = Promise.withResolvers<unknown>()
+    const timer = setTimeout(() => {
+      this.#timers.delete(timer)
+      if (!this.#waiters.delete(id)) return
+      reject(new AgentError(504, 'TERMINALS_AGENT_TIMEOUT', `${method} got no answer from agent "${this.id}"`))
+    }, ms)
+    this.#timers.add(timer)
+    this.#waiters.set(id, {
+      resolve: (result) => {
+        clearTimeout(timer)
+        resolve(result)
+      },
+      reject: (err) => {
+        clearTimeout(timer)
+        reject(err)
+      },
+    })
+    try {
+      this.#write({ id, method, params })
+    } catch (err) {
+      this.#waiters.delete(id)
+      clearTimeout(timer)
+      throw err
+    }
+    return promise
+  }
+
+  notify(method: string, params: Json): void {
+    this.#write({ method, params })
+  }
+
+  answer(id: string, result: Json): void {
+    this.#write({ id: numericOr(id), result })
+    this.#answered.add(id)
+  }
+
+  #refuse(id: string, code: number, message: string): void {
+    this.#write({ id: numericOr(id), error: { code, message } })
+    this.#answered.add(id)
+  }
+
+  // MARK: Conversation
+
+  /** The system prompt the session was opened with (session/new, or the last session/load), if any. */
+  systemPrompt(): Json | undefined {
+    let found: Json | undefined
+    for (const { method, params } of this.#requests.values())
+      if ((method === 'session/new' || method === 'session/load') && isJson(params.systemPrompt))
+        found = params.systemPrompt
+    return found
+  }
+
+  /** Opens the session: initialize, then a new session, or the old one again after the agent was started anew. A
+   * system prompt goes with either. */
+  async open(resume: string | undefined, systemPrompt?: Json): Promise<void> {
+    await this.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: 'argus', title: 'Argus', version: '0.2.0' },
+    })
+    if (resume === undefined) {
+      await this.request('session/new', {
+        cwd: this.cwd,
+        mcpServers: [],
+        ...(systemPrompt !== undefined && { systemPrompt }),
+      })
+    } else {
+      this.#skipUntil = `${this.#run}.${String(this.#seq + 1)}`
+      await this.request('session/load', {
+        sessionId: resume,
+        cwd: this.cwd,
+        mcpServers: [],
+        ...(systemPrompt !== undefined && { systemPrompt }),
+      })
+    }
+    this.state = 'live'
+    this.#changed()
+  }
+
+  prompt(words: string, images: PromptImage[] = [], files: PromptFile[] = []): void {
+    if (this.sessionId === undefined)
+      throw new AgentError(409, 'TERMINALS_AGENT_STARTING', 'the agent has no session yet')
+    if (images.length > 0 && !this.images)
+      throw new AgentError(400, 'TERMINALS_AGENT_NO_IMAGES', `agent "${this.id}" takes no images`)
+    if (files.length > 0 && !this.files)
+      throw new AgentError(400, 'TERMINALS_AGENT_NO_FILES', `agent "${this.id}" takes no files`)
+    if (this.busy && !this.steering)
+      throw new AgentError(409, 'TERMINALS_AGENT_BUSY', `agent "${this.id}" is still on its turn`)
+    // The pictures and files first, then the words about them.
+    const blocks: Json[] = images.map((image) => ({ type: 'image', mimeType: image.mimeType, data: image.data }))
+    for (const file of files) {
+      const contents = 'text' in file ? { text: file.text } : { blob: file.data }
+      blocks.push({ type: 'resource', resource: { uri: file.uri, mimeType: file.mimeType, ...contents } })
+    }
+    if (words !== '') blocks.push({ type: 'text', text: words })
+    if (this.busy) this.#steer(this.sessionId, blocks)
+    else this.#send(this.sessionId, blocks)
+  }
+
+  // A prompt of its own turn.
+  #send(sessionId: string, blocks: Json[]): void {
+    this.busy = true
+    this.#prompts.push(promptOf({ prompt: blocks }))
+    this.#place()
+    // The answer (its stopReason) ends the turn in #handle; nobody waits on it here.
+    this.request('session/prompt', { sessionId, prompt: blocks }, 2 ** 31 - 1).catch(() => undefined)
+    this.#changed()
+  }
+
+  // A prompt into the turn that is on, as Claude Code takes what is typed while it works: the agent reads it between
+  // its steps. Its entry comes with the agent's answer that it took it (see #response), which is also where a restart
+  // finds it. Had the turn just ended, the agent says so (promptRequired) and the prompt starts a turn of its own.
+  #steer(sessionId: string, blocks: Json[]): void {
+    this.request(STEERING, { sessionId, prompt: blocks, _meta: { steering: { idleBehavior: 'promptRequired' } } })
+      .then((result) => {
+        if (isJson(result) && result.outcome === 'promptRequired') this.#send(sessionId, blocks)
+      })
+      .catch((err: unknown) => {
+        this.#log.warn({ err, agent: this.id }, 'a prompt sent during a turn was not taken')
+      })
+  }
+
+  cancel(): void {
+    if (this.sessionId === undefined) return
+    for (const permission of this.pending.values())
+      this.answer(permission.request, { outcome: { outcome: 'cancelled' } })
+    this.pending.clear()
+    this.notify('session/cancel', { sessionId: this.sessionId })
+    this.#changed()
+  }
+
+  decide(request: string, option: string | undefined): void {
+    const permission = this.pending.get(request)
+    if (permission === undefined)
+      throw new AgentError(404, 'TERMINALS_PERMISSION_NOT_FOUND', `agent "${this.id}" asks nothing as ${request}`)
+    if (option !== undefined && !permission.options.some((o) => o.optionId === option))
+      throw new AgentError(400, 'TERMINALS_PERMISSION_OPTION', `no option "${option}" for ${request}`)
+    this.answer(
+      request,
+      option === undefined
+        ? { outcome: { outcome: 'cancelled' } }
+        : { outcome: { outcome: 'selected', optionId: option } },
+    )
+    this.pending.delete(request)
+    this.#changed()
+  }
+
+  /** Sets one of the session's settings (ACP session/set_config_option): model, effort, mode, ... */
+  async setOption(option: string, value: string | boolean): Promise<void> {
+    if (this.sessionId === undefined)
+      throw new AgentError(409, 'TERMINALS_AGENT_STARTING', 'the agent has no session yet')
+    await this.request('session/set_config_option', { sessionId: this.sessionId, configId: option, value })
+  }
+
+  async setMode(mode: string): Promise<void> {
+    if (this.sessionId === undefined)
+      throw new AgentError(409, 'TERMINALS_AGENT_STARTING', 'the agent has no session yet')
+    await this.request('session/set_mode', { sessionId: this.sessionId, modeId: mode })
+    this.mode = mode
+    this.#changed()
+  }
+
+  // A sent prompt goes into the entries before the first thing its turn brings, or before its end.
+  #place(): void {
+    if (this.#placed > this.#turns) return
+    const prompt = this.#prompts[this.#placed]
+    if (prompt === undefined) return
+    this.#placed += 1
+    this.#push(userEntry(prompt))
+  }
+
+  #push(entry: Entry): number {
+    this.entries.push(entry)
+    const index = this.entries.length - 1
+    this.#lastOf.set(('parent' in entry ? entry.parent : undefined) ?? '', index)
+    if (!this.#replaying) this.#emit({ type: 'entry', agent: this.id, index, entry })
+    return index
+  }
+
+  #handle(message: Json): void {
+    const id = idOf(message)
+    const method = text(message.method)
+    if (id !== undefined && method === undefined) this.#response(id, message)
+    else if (id !== undefined && method !== undefined) this.#asked(id, method, message.params)
+    else if (method === 'session/update' && isJson(message.params)) {
+      if (this.#skipUntil === undefined && isJson(message.params.update)) this.#update(message.params.update)
+    }
+  }
+
+  #response(id: string, message: Json): void {
+    const sent = this.#requests.get(id)
+    const waiter = this.#waiters.get(id)
+    this.#waiters.delete(id)
+    const result = message.result
+    if (isJson(message.error)) {
+      waiter?.reject(new AgentError(502, 'TERMINALS_AGENT_ERROR', text(message.error.message) ?? 'the agent refused'))
+    } else {
+      waiter?.resolve(result)
+    }
+    if (sent === undefined) return
+    switch (sent.method) {
+      case 'initialize': {
+        const capabilities = isJson(result) && isJson(result.agentCapabilities) ? result.agentCapabilities : {}
+        const prompts = isJson(capabilities.promptCapabilities) ? capabilities.promptCapabilities : {}
+        this.images = prompts.image === true
+        this.files = prompts.embeddedContext === true
+        const extensions = metaOf(result)
+        this.steering = isJson(extensions.steering) && extensions.steering.supported === true
+        // A new run of the agent: the prompts sent before it belong to the runs before, and a turn the last run left
+        // open ended with it.
+        const order = [...this.#requests.keys()]
+        const at = order.indexOf(id)
+        const before = order.slice(0, at).filter((key) => this.#requests.get(key)?.method === 'session/prompt').length
+        if (before > this.#turns) {
+          for (; this.#placed < before; this.#placed += 1)
+            this.#push(userEntry(this.#prompts[this.#placed] ?? { text: '', images: [], files: [] }))
+          this.#turns = before
+          this.#push({ kind: 'turn', stopReason: 'interrupted' })
+        }
+        this.busy = false
+        // After a restart from the files: a session/load sent next replays history, which is skipped.
+        const next = order[at + 1]
+        if (next !== undefined && this.#requests.get(next)?.method === 'session/load') this.#skipUntil = next
+        break
+      }
+      case 'session/new':
+      case 'session/load': {
+        if (sent.method === 'session/new' && isJson(result)) this.sessionId = text(result.sessionId)
+        if (sent.method === 'session/load') this.sessionId = text(sent.params.sessionId)
+        if (this.#skipUntil === id) this.#skipUntil = undefined
+        if (isJson(result) && Array.isArray(result.configOptions)) this.options = result.configOptions as unknown[]
+        if (isJson(result) && isJson(result.modes)) {
+          const { availableModes, currentModeId } = result.modes
+          if (Array.isArray(availableModes))
+            this.modes = availableModes.filter(isJson).map((m) => ({ id: text(m.id) ?? '', name: text(m.name) ?? '' }))
+          this.mode = text(currentModeId) ?? this.mode
+        }
+        if (!isJson(message.error) && this.state === 'starting') this.state = 'live'
+        this.#changed()
+        break
+      }
+      case 'session/set_config_option': {
+        if (isJson(result) && Array.isArray(result.configOptions)) {
+          this.options = result.configOptions as unknown[]
+          this.#changed()
+        }
+        break
+      }
+      case STEERING: {
+        // Taken into the running turn: the words show from here on.
+        if (isJson(result) && result.outcome === 'injected') this.#push(userEntry(promptOf(sent.params)))
+        break
+      }
+      case 'session/prompt': {
+        this.#place()
+        this.#turns += 1
+        this.busy = this.#prompts.length > this.#turns
+        const stopReason = isJson(result) ? (text(result.stopReason) ?? 'end_turn') : 'error'
+        this.#push({ kind: 'turn', stopReason })
+        this.#changed()
+        break
+      }
+      default:
+        break
+    }
+  }
+
+  #asked(id: string, method: string, params: unknown): void {
+    if (method === 'session/request_permission' && isJson(params)) {
+      if (this.#answered.has(id)) return
+      const toolCall = isJson(params.toolCall) ? params.toolCall : {}
+      const options = Array.isArray(params.options)
+        ? params.options
+            .filter(isJson)
+            .map((o) => ({ optionId: text(o.optionId) ?? '', name: text(o.name) ?? '', kind: text(o.kind) ?? '' }))
+        : []
+      const toolCallId = text(toolCall.toolCallId)
+      const title = text(toolCall.title) ?? (toolCallId === undefined ? undefined : this.#toolTitle(toolCallId))
+      this.pending.set(id, {
+        request: id,
+        ...(toolCallId !== undefined && { toolCallId }),
+        ...(title !== undefined && { title }),
+        options,
+      })
+      this.#changed()
+      return
+    }
+    // Nothing else was offered in initialize (no fs, no terminal): say so, unless it was said before a restart.
+    if (this.#answered.has(id) || this.state === 'finished') return
+    if (this.#attachment === undefined) this.#owed.set(id, method)
+    else this.#refuse(id, -32601, `${method} is not supported by this client`)
+  }
+
+  // What a tool call gave: its pictures are taken out (a screenshot is 100 KB of base64 that would ride along with
+  // every event of the entry) and kept for agent.image; the entry says their type and size.
+  #content(index: number, entry: Extract<Entry, { kind: 'tool' }>, content: unknown[]): void {
+    const images: PromptImage[] = []
+    entry.content = content.map((item) => {
+      const inner = isJson(item) && item.type === 'content' && isJson(item.content) ? item.content : undefined
+      const data = inner?.type === 'image' ? text(inner.data) : undefined
+      if (!isJson(item) || inner === undefined || data === undefined) return item
+      const mimeType = text(inner.mimeType) ?? 'image/png'
+      images.push({ mimeType, data })
+      return { ...item, content: { type: 'image', mimeType, bytes: base64Bytes(data) } }
+    })
+    if (images.length > 0) {
+      this.#images.set(index, images)
+      entry.images = images.map((image) => ({ mimeType: image.mimeType, bytes: base64Bytes(image.data) }))
+    } else {
+      this.#images.delete(index)
+      delete entry.images
+    }
+  }
+
+  /** A picture a tool call gave: the n-th of the entry at index. */
+  image(index: number, n: number): PromptImage | undefined {
+    return this.#images.get(index)?.[n]
+  }
+
+  #toolTitle(toolCallId: string): string | undefined {
+    const index = this.#tools.get(toolCallId)
+    const entry = index === undefined ? undefined : this.entries[index]
+    return entry?.kind === 'tool' ? entry.title : undefined
+  }
+
+  #update(update: Json): void {
+    const kind = text(update.sessionUpdate)
+    switch (kind) {
+      case 'agent_message_chunk':
+      case 'agent_thought_chunk': {
+        this.#place()
+        const words = chunkText(update.content)
+        const role = kind === 'agent_message_chunk' ? 'agent' : 'thought'
+        // A subagent's words go on its own last entry, not into the agent's (subagents run side by side).
+        const parent = parentOf(update)
+        const at = this.#lastOf.get(parent ?? '')
+        const last = at === undefined ? undefined : this.entries[at]
+        if (at !== undefined && (last?.kind === 'agent' || last?.kind === 'thought') && last.kind === role) {
+          last.text += words
+          if (!this.#replaying) this.#emit({ type: 'append', agent: this.id, index: at, text: words })
+        } else {
+          this.#push({ kind: role, text: words, ...(parent !== undefined && { parent }) })
+        }
+        break
+      }
+      case 'user_message_chunk':
+        // A subagent's prompt is in its Agent call's input already.
+        if (parentOf(update) === undefined) this.#push({ kind: 'user', text: chunkText(update.content) })
+        break
+      case 'tool_call': {
+        this.#place()
+        const id = text(update.toolCallId) ?? ''
+        const name = toolNameOf(update)
+        const parent = parentOf(update)
+        const subagent = subagentOf(name, update.rawInput)
+        const index = this.#push({
+          kind: 'tool',
+          id,
+          title: text(update.title) ?? 'tool',
+          ...(name !== undefined && { name }),
+          ...(parent !== undefined && { parent }),
+          ...(subagent !== undefined && { subagent }),
+          ...(text(update.kind) !== undefined && { tool: text(update.kind) }),
+          ...(text(update.status) !== undefined && { status: text(update.status) }),
+          ...(Array.isArray(update.locations) && { locations: update.locations as unknown[] }),
+          ...(update.rawInput !== undefined && { input: update.rawInput }),
+        })
+        this.#tools.set(id, index)
+        const made = this.entries[index]
+        if (made?.kind === 'tool' && Array.isArray(update.content)) this.#content(index, made, update.content)
+        if (subagent !== undefined) this.#changed()
+        break
+      }
+      case 'tool_call_update': {
+        const index = this.#tools.get(text(update.toolCallId) ?? '')
+        const entry = index === undefined ? undefined : this.entries[index]
+        if (index === undefined || entry?.kind !== 'tool') break
+        const title = text(update.title)
+        const status = text(update.status)
+        const tool = text(update.kind)
+        if (title !== undefined) entry.title = title
+        if (status !== undefined) entry.status = status
+        if (tool !== undefined) entry.tool = tool
+        if (Array.isArray(update.content)) this.#content(index, entry, update.content)
+        if (Array.isArray(update.locations)) entry.locations = update.locations as unknown[]
+        if (update.rawInput !== undefined) entry.input = update.rawInput
+        const subagent = subagentOf(entry.name ?? toolNameOf(update), entry.input)
+        if (subagent !== undefined) entry.subagent = subagent
+        if (!this.#replaying) this.#emit({ type: 'entry', agent: this.id, index, entry })
+        if (entry.subagent !== undefined) this.#changed()
+        break
+      }
+      case 'plan':
+        if (Array.isArray(update.entries)) this.plan = update.entries as unknown[]
+        this.#changed()
+        break
+      case 'usage_update':
+        this.usage = Object.fromEntries(Object.entries(update).filter(([key]) => key !== 'sessionUpdate'))
+        this.#changed()
+        break
+      case 'session_info_update':
+        if (text(update.title) !== undefined) this.title = text(update.title)
+        this.#changed()
+        break
+      case 'config_option_update':
+        if (Array.isArray(update.configOptions)) this.options = update.configOptions as unknown[]
+        this.#changed()
+        break
+      case 'current_mode_update':
+        this.mode = text(update.currentModeId) ?? this.mode
+        this.#changed()
+        break
+      case 'available_commands_update':
+        if (Array.isArray(update.availableCommands))
+          this.commands = update.availableCommands.filter(isJson).flatMap((c) => command(c) ?? [])
+        this.#changed()
+        break
+      default:
+        break
+    }
+  }
+
+  close(): void {
+    this.#closed = true
+    for (const timer of this.#timers) clearTimeout(timer)
+    this.#timers.clear()
+    this.#attachment?.close()
+    this.#attachment = undefined
+  }
+}
+
+// MARK: Helpers
+
+function parse(line: string): Json | undefined {
+  try {
+    const value: unknown = JSON.parse(line)
+    return isJson(value) ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
+// JSON-RPC ids are numbers or strings; kept as strings here, sent back in the type they came in.
+function idOf(message: Json): string | undefined {
+  const { id } = message
+  if (typeof id === 'string') return id
+  if (typeof id === 'number') return `#${String(id)}`
+  return undefined
+}
+
+// ACP's extension field of a message or result; {} when it has none.
+function metaOf(value: unknown): Json {
+  // oxlint-disable-next-line no-underscore-dangle -- _meta is ACP's own name for the field
+  return isJson(value) && isJson(value._meta) ? value._meta : {}
+}
+
+// Claude's adapter says in _meta.claudeCode which tool a call is, and which subagent's (its Agent call) an update is.
+function claudeMeta(update: Json): Json {
+  const meta = metaOf(update)
+  return isJson(meta.claudeCode) ? meta.claudeCode : {}
+}
+const parentOf = (update: Json): string | undefined => text(claudeMeta(update).parentToolUseId)
+const toolNameOf = (update: Json): string | undefined => text(claudeMeta(update).toolName)
+
+// An Agent (Task) call starts a subagent: its kind, from the call's input.
+function subagentOf(name: string | undefined, input: unknown): string | undefined {
+  if (name !== 'Agent' && name !== 'Task') return undefined
+  return (isJson(input) ? text(input.subagent_type) : undefined) ?? 'general-purpose'
+}
+
+const numericOr = (id: string): string | number => (id.startsWith('#') ? Number(id.slice(1)) : id)
+
+function chunkText(content: unknown): string {
+  if (!isJson(content)) return ''
+  if (content.type === 'text') return text(content.text) ?? ''
+  return `[${text(content.type) ?? 'content'}]`
+}
+
+// A prompt's words (its text blocks), its pictures (image blocks) and files (embedded resources), by type and size.
+function promptOf(params: unknown): Prompt {
+  const blocks = isJson(params) && Array.isArray(params.prompt) ? params.prompt.filter(isJson) : []
+  return {
+    text: blocks
+      .filter((block) => block.type !== 'image' && block.type !== 'resource')
+      .map((block) => chunkText(block))
+      .join(''),
+    images: blocks.flatMap((block) =>
+      block.type === 'image'
+        ? [{ mimeType: text(block.mimeType) ?? 'image', bytes: base64Bytes(text(block.data) ?? '') }]
+        : [],
+    ),
+    files: blocks.flatMap((block) =>
+      block.type === 'resource' && isJson(block.resource) ? [fileOf(block.resource)] : [],
+    ),
+  }
+}
+
+function fileOf(resource: Json): FileInfo {
+  const uri = text(resource.uri) ?? ''
+  const words = text(resource.text)
+  return {
+    name: nameOf(uri),
+    mimeType: text(resource.mimeType) ?? 'application/octet-stream',
+    bytes: words === undefined ? base64Bytes(text(resource.blob) ?? '') : Buffer.byteLength(words),
+  }
+}
+
+// The last part of a uri's path, decoded: what the file is called.
+function nameOf(uri: string): string {
+  const last = uri.split(/[/\\]/).findLast((part) => part !== '') ?? uri
+  try {
+    return decodeURIComponent(last)
+  } catch {
+    return last
+  }
+}
+
+const userEntry = (prompt: Prompt): Entry => ({
+  kind: 'user',
+  text: prompt.text,
+  ...(prompt.images.length > 0 && { images: prompt.images }),
+  ...(prompt.files.length > 0 && { files: prompt.files }),
+})
+
+// The size of what base64 text holds.
+const base64Bytes = (data: string): number => {
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0
+  return Math.max(0, Math.floor((data.length * 3) / 4) - padding)
+}
+
+const machineOf = (address: string): string | undefined => {
+  const slash = address.indexOf('/')
+  return slash === -1 ? undefined : address.slice(0, slash)
+}
+
+// MARK: All agents
+
+/** An entry that holds what was searched for: where it is, and the words around it. */
+export interface SearchHit {
+  agent: string
+  name: string
+  index: number
+  kind: Entry['kind']
+  text: string
+}
+
+// Up to 40 characters before the match and 100 after it, on one line.
+function snippet(words: string, at: number, length: number): string {
+  const start = Math.max(0, at - 40)
+  const end = Math.min(words.length, at + length + 100)
+  const piece = words.slice(start, end).replaceAll(/\s+/g, ' ').trim()
+  return `${start > 0 ? '…' : ''}${piece}${end < words.length ? '…' : ''}`
+}
+
+export interface StartParams {
+  kind: string
+  cwd: string
+  on?: string
+  name?: string
+  mode?: string
+  prompt?: string
+  // Added to the agent's own system prompt (ACP systemPrompt, mode append), for this session and when it is resumed.
+  instructions?: string
+  // Session settings to set once it is open (ACP configOptions by id: model, effort, ...).
+  options?: Record<string, string | boolean>
+}
+
+/** The agents of this server: started here, or found again in herdr-core by their labels. */
+export class Agents {
+  readonly #host: AgentHost
+  readonly #adapters: Record<string, Adapter>
+  readonly #log: Logger
+  readonly #agents = new Map<string, Agent>()
+  readonly #listeners = new Set<(event: AgentEvent) => void>()
+
+  constructor(host: AgentHost, adapters: Record<string, Adapter>, log: Logger) {
+    this.#host = host
+    this.#adapters = adapters
+    this.#log = log
+  }
+
+  kinds(): string[] {
+    return Object.keys(this.#adapters)
+  }
+
+  subscribe(listener: (event: AgentEvent) => void): () => void {
+    this.#listeners.add(listener)
+    return () => this.#listeners.delete(listener)
+  }
+
+  #emit = (event: AgentEvent): void => {
+    for (const listener of this.#listeners) {
+      try {
+        listener(event)
+      } catch (err) {
+        this.#log.warn({ err }, 'a listener of agent events failed')
+      }
+    }
+  }
+
+  #make(init: ConstructorParameters<typeof Agent>[3]): Agent {
+    const agent = new Agent(this.#host, this.#emit, this.#log, init)
+    this.#agents.set(agent.id, agent)
+    return agent
+  }
+
+  /** Finds the agents herdr-core keeps (by their labels) and reattaches to the live ones. */
+  async recover(): Promise<void> {
+    const terminals = await this.#host.terminals()
+    for (const facts of terminals) {
+      const labels = facts.labels ?? {}
+      const id = labels[LABEL_ID]
+      const kind = labels[LABEL_KIND]
+      const dir = labels[LABEL_DIR]
+      if (id === undefined || kind === undefined || dir === undefined) continue
+      // A resumed agent has a newer terminal than the one it left; the live one wins.
+      const known = this.#agents.get(id)
+      if (known !== undefined && (known.state === 'live' || facts.state !== 'live')) continue
+      known?.close()
+      const agent = this.#make({
+        id,
+        kind,
+        name: labels[LABEL_NAME] ?? facts.name ?? id,
+        cwd: facts.cwd ?? '',
+        dir,
+        terminal: facts.address,
+        state: facts.state === 'live' ? 'live' : 'finished',
+      })
+      if (agent.state !== 'live') continue
+      try {
+        await agent.load()
+        await agent.connect()
+      } catch (err) {
+        this.#log.warn({ err, agent: id }, 'an agent could not be reattached')
+      }
+    }
+  }
+
+  /** Entries of every agent's conversation that hold `query` (any case), newest agent first, latest entry first. */
+  async search(query: string, limit = 100): Promise<SearchHit[]> {
+    const needle = query.toLowerCase()
+    const hits: SearchHit[] = []
+    const agents = [...this.#agents.values()].toSorted((a, b) => b.updated - a.updated)
+    for (const agent of agents) {
+      try {
+        await agent.load()
+      } catch (err) {
+        this.#log.warn({ err, agent: agent.id }, 'an agent could not be read for a search')
+        continue
+      }
+      for (let index = agent.entries.length - 1; index >= 0; index -= 1) {
+        const entry = agent.entries[index]
+        if (entry === undefined || entry.kind === 'turn') continue
+        const words = entry.kind === 'tool' ? entry.title : entry.text
+        const at = words.toLowerCase().indexOf(needle)
+        if (at === -1) continue
+        hits.push({
+          agent: agent.id,
+          name: agent.name,
+          index,
+          kind: entry.kind,
+          text: snippet(words, at, needle.length),
+        })
+        if (hits.length >= limit) return hits
+      }
+    }
+    return hits
+  }
+
+  list(): AgentView[] {
+    return [...this.#agents.values()].map((agent) => agent.view())
+  }
+
+  #find(id: string): Agent {
+    const agent = this.#agents.get(id)
+    if (agent === undefined) throw notFound(id)
+    return agent
+  }
+
+  async get(id: string, from = 0): Promise<{ agent: AgentView; entries: Entry[] }> {
+    const agent = this.#find(id)
+    await agent.load()
+    return { agent: agent.view(), entries: agent.entries.slice(from) }
+  }
+
+  /** A picture a tool call gave (the entry's images say which there are): its type and its bytes in base64. */
+  async image(id: string, index: number, n: number): Promise<PromptImage> {
+    const agent = this.#find(id)
+    await agent.load()
+    const image = agent.image(index, n)
+    if (image === undefined)
+      throw new AgentError(
+        404,
+        'TERMINALS_IMAGE_NOT_FOUND',
+        `no picture ${String(n)} in entry ${String(index)} of agent "${id}"`,
+      )
+    return image
+  }
+
+  async start(params: StartParams): Promise<AgentView> {
+    const adapter = this.#adapters[params.kind]
+    if (adapter === undefined)
+      throw new AgentError(
+        400,
+        'TERMINALS_AGENT_KIND',
+        `no agent kind "${params.kind}"; the kinds: ${this.kinds().join(', ')}`,
+      )
+    const id = `a${randomBytes(4).toString('hex')}`
+    const home = await this.#host.home(params.on)
+    const dir = `${home}/.local/state/argus-agents/${id}`
+    const name = params.name ?? `${params.kind}-${id.slice(1, 5)}`
+    const terminal = await this.#host.run({
+      argv: ['/bin/sh', '-c', SCRIPT, 'argus-agent', dir, ...adapter.argv],
+      cwd: params.cwd,
+      env: adapter.env ?? {},
+      ...(params.on !== undefined && { on: params.on }),
+      name,
+      labels: { [LABEL_ID]: id, [LABEL_KIND]: params.kind, [LABEL_DIR]: dir, [LABEL_NAME]: name },
+    })
+    const agent = this.#make({ id, kind: params.kind, name, cwd: params.cwd, dir, terminal, state: 'starting' }).fresh()
+    const systemPrompt =
+      params.instructions === undefined
+        ? undefined
+        : { mode: 'append', content: [{ type: 'text', text: params.instructions }] }
+    await this.#begin(agent, undefined, systemPrompt)
+    if (params.mode !== undefined) await agent.setMode(params.mode)
+    for (const [option, value] of Object.entries(params.options ?? {})) await agent.setOption(option, value)
+    if (params.prompt !== undefined) agent.prompt(params.prompt)
+    return agent.view()
+  }
+
+  // Attach, then open the session; an agent that never answers is ended rather than left half started.
+  async #begin(agent: Agent, resume: string | undefined, systemPrompt?: Json): Promise<void> {
+    try {
+      await agent.connect()
+      await agent.open(resume, systemPrompt)
+    } catch (err) {
+      agent.error = err instanceof Error ? err.message : String(err)
+      await this.#host.kill(agent.terminal).catch(() => undefined)
+      throw err instanceof AgentError ? err : new AgentError(502, 'TERMINALS_AGENT_FAILED', agent.error)
+    }
+  }
+
+  /** Starts a finished agent anew in a new terminal, with the same files, and loads its session. */
+  async resume(id: string): Promise<AgentView> {
+    const old = this.#find(id)
+    if (old.state !== 'finished')
+      throw new AgentError(409, 'TERMINALS_AGENT_RUNNING', `agent "${id}" is running; nothing to resume`)
+    await old.load()
+    const session = old.sessionId
+    const adapter = this.#adapters[old.kind]
+    if (session === undefined || adapter === undefined)
+      throw new AgentError(409, 'TERMINALS_AGENT_NO_SESSION', `agent "${id}" has no session to load`)
+    const terminal = await this.#host.run({
+      argv: ['/bin/sh', '-c', SCRIPT, 'argus-agent', old.dir, ...adapter.argv],
+      cwd: old.cwd,
+      env: adapter.env ?? {},
+      ...(old.on !== undefined && { on: old.on }),
+      name: old.name,
+      labels: { [LABEL_ID]: id, [LABEL_KIND]: old.kind, [LABEL_DIR]: old.dir, [LABEL_NAME]: old.name },
+    })
+    old.close()
+    await this.#host.remove(old.terminal).catch(() => undefined)
+    // The new run reads the same files: the entries come back from them, then the session is loaded.
+    const agent = this.#make({
+      id,
+      kind: old.kind,
+      name: old.name,
+      cwd: old.cwd,
+      dir: old.dir,
+      terminal,
+      state: 'starting',
+    })
+    await agent.load()
+    await this.#begin(agent, session, agent.systemPrompt())
+    return agent.view()
+  }
+
+  prompt(id: string, words: string, images: PromptImage[] = [], files: PromptFile[] = []): AgentView {
+    if (words === '' && images.length === 0 && files.length === 0)
+      throw new AgentError(400, 'TERMINALS_AGENT_EMPTY', 'a prompt needs words, an image or a file')
+    const agent = this.#live(id)
+    agent.prompt(words, images, files)
+    return agent.view()
+  }
+
+  cancel(id: string): AgentView {
+    const agent = this.#live(id)
+    agent.cancel()
+    return agent.view()
+  }
+
+  decide(id: string, request: string, option: string | undefined): AgentView {
+    const agent = this.#live(id)
+    agent.decide(request, option)
+    return agent.view()
+  }
+
+  async option(id: string, option: string, value: string | boolean): Promise<AgentView> {
+    const agent = this.#live(id)
+    await agent.setOption(option, value)
+    return agent.view()
+  }
+
+  async mode(id: string, mode: string): Promise<AgentView> {
+    const agent = this.#live(id)
+    await agent.setMode(mode)
+    return agent.view()
+  }
+
+  /** Gives the agent another name, live or finished; it is kept on its terminal, so a restart finds it. */
+  async rename(id: string, name: string): Promise<AgentView> {
+    const agent = this.#find(id)
+    await this.#host.label(agent.terminal, { [LABEL_NAME]: name })
+    agent.rename(name)
+    return agent.view()
+  }
+
+  async kill(id: string): Promise<AgentView> {
+    const agent = this.#find(id)
+    await this.#host.kill(agent.terminal)
+    await agent.readMore()
+    return agent.view()
+  }
+
+  async remove(id: string): Promise<void> {
+    const agent = this.#find(id)
+    if (agent.state !== 'finished')
+      throw new AgentError(409, 'TERMINALS_AGENT_RUNNING', `agent "${id}" is running; kill it first`)
+    agent.close()
+    await this.#host.remove(agent.terminal).catch(() => undefined)
+    this.#agents.delete(id)
+    this.#emit({ type: 'removed', agent: id })
+  }
+
+  #live(id: string): Agent {
+    const agent = this.#find(id)
+    if (agent.state === 'finished')
+      throw new AgentError(409, 'TERMINALS_AGENT_ENDED', `agent "${id}" has ended; agent.resume starts it again`)
+    return agent
+  }
+
+  close(): void {
+    for (const agent of this.#agents.values()) agent.close()
+    this.#listeners.clear()
+  }
+}

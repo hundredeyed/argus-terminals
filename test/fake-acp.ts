@@ -1,0 +1,348 @@
+// A small ACP agent for the agents' tests: JSON-RPC 2.0, one message per line on stdin and stdout, no AI. Its sessions
+// are kept in files beside it (FAKE_ACP_DIR), so a new run can load one. What a prompt does depends on its words:
+//   permission  a tool call that asks for permission, then waits for the answer
+//   subagent    starts an Explore subagent (an Agent call), whose call and words come with its parentToolUseId,
+//               between words of its own; "subagent slow" leaves it at work until session/cancel
+//   screenshot  a tool call that gives a picture (a 1x1 png), then "here it is"
+//   slow        some text, then waits for session/cancel, or for a prompt steered into the turn (_session/steering),
+//               which it answers "steered: <prompt>" and ends the turn with
+//   die         exits at once, in the middle of its turn
+//   fs          asks the client to read a file (which this client does not offer)
+//   otherwise   answers "echo: <prompt>" in two pieces, an image in the prompt written as [<its mimeType>] and a file
+//               as [<its uri>: <its text, or its bytes' count>]
+// With FAKE_ACP_PLAIN=1 it takes neither pictures nor files (no promptCapabilities).
+import fs from 'node:fs'
+import path from 'node:path'
+import readline from 'node:readline'
+
+type Json = Record<string, unknown>
+
+const dir = process.env.FAKE_ACP_DIR ?? process.cwd()
+const send = (message: Json) => {
+  if (message.id !== undefined && message.id === turn && 'result' in message) turn = undefined
+  process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
+}
+const update = (sessionId: string, value: Json) => {
+  send({ method: 'session/update', params: { sessionId, update: value } })
+}
+const chunk = (sessionId: string, text: string) => {
+  update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+}
+
+interface Turn {
+  prompt: string
+  reply: string
+}
+const historyFile = (sessionId: string) => path.join(dir, `fake-acp-${sessionId}.json`)
+const history = (sessionId: string): Turn[] =>
+  fs.existsSync(historyFile(sessionId)) ? (JSON.parse(fs.readFileSync(historyFile(sessionId), 'utf8')) as Turn[]) : []
+const remember = (sessionId: string, turn: Turn) => {
+  fs.writeFileSync(historyFile(sessionId), JSON.stringify([...history(sessionId), turn]))
+}
+
+// Settings, as ACP configOptions: a model and an effort, kept per run.
+const options = {
+  model: 'default',
+  effort: 'medium',
+}
+const configOptions = () => [
+  {
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    currentValue: options.model,
+    options: [
+      { value: 'default', name: 'Default' },
+      { value: 'opus', name: 'Opus' },
+      { value: 'sonnet', name: 'Sonnet' },
+    ],
+  },
+  {
+    id: 'effort',
+    name: 'Effort',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: options.effort,
+    options: ['low', 'medium', 'high', 'max'].map((value) => ({ value, name: value })),
+  },
+]
+
+const MODES = {
+  currentModeId: 'default',
+  availableModes: [
+    { id: 'default', name: 'Default' },
+    { id: 'auto', name: 'Auto' },
+  ],
+}
+
+// Requests this agent sent, waiting for the client's answer.
+const asked = new Map<number, (message: Json) => void>()
+let nextId = 900
+const ask = (method: string, params: Json): Promise<Json> => {
+  nextId += 1
+  const id = nextId
+  send({ id, method, params })
+  return new Promise((resolve) => asked.set(id, resolve))
+}
+// Ends the wait of a slow turn: true when a prompt was steered into it, false when it was cancelled.
+let cancel: ((steered: boolean) => void) | undefined
+// A turn is on: its request's id.
+let turn: unknown
+// The system prompt the session was opened with (systemPrompt of session/new or session/load).
+let instructions = ''
+const instructionsOf = (params: Json): string => {
+  const given = params.systemPrompt as { mode?: string; content?: { text?: string }[] } | undefined
+  return given === undefined ? '' : `${given.mode ?? ''}: ${(given.content ?? []).map((c) => c.text ?? '').join('')}`
+}
+
+async function prompt(id: unknown, sessionId: string, text: string): Promise<void> {
+  turn = id
+  if (text.includes('die')) process.exit(1)
+  if (text.includes('permission')) {
+    update(sessionId, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc1',
+      title: 'Write probe.txt',
+      kind: 'edit',
+      status: 'pending',
+    })
+    const answer = await ask('session/request_permission', {
+      sessionId,
+      toolCall: { toolCallId: 'tc1' },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+    })
+    const outcome = (answer.result as { outcome?: { outcome?: string; optionId?: string } } | undefined)?.outcome
+    const allowed = outcome?.outcome === 'selected' && outcome.optionId === 'allow'
+    update(sessionId, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc1',
+      status: allowed ? 'completed' : 'failed',
+    })
+    chunk(sessionId, allowed ? 'wrote it' : 'not allowed')
+    send({ id, result: { stopReason: outcome?.outcome === 'cancelled' ? 'cancelled' : 'end_turn' } })
+    return
+  }
+  if (text.includes('a2ui-action')) {
+    const name = /"name":\s*"([^"]+)"/.exec(text)?.[1] ?? '?'
+    chunk(sessionId, `got ${name}`)
+    send({ id, result: { stopReason: 'end_turn' } })
+    return
+  }
+  if (text.includes('show ui')) {
+    const surface = {
+      version: '1.0',
+      createSurface: {
+        surfaceId: 'pick',
+        catalogId: 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json',
+        components: [
+          { id: 'root', component: 'Button', child: 'label', action: { event: { name: 'picked' } } },
+          { id: 'label', component: 'Text', text: 'Pick' },
+        ],
+      },
+    }
+    chunk(sessionId, `Here:\n\`\`\`a2ui\n${JSON.stringify([surface])}\n\`\`\`\n`)
+    send({ id, result: { stopReason: 'end_turn' } })
+    return
+  }
+  if (text.includes('instructions')) {
+    chunk(sessionId, instructions === '' ? 'none' : instructions)
+    send({ id, result: { stopReason: 'end_turn' } })
+    return
+  }
+  if (text.includes('screenshot')) {
+    update(sessionId, {
+      _meta: { claudeCode: { toolName: 'Read' } },
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tcS',
+      title: 'Read shot.png',
+      kind: 'read',
+      status: 'pending',
+    })
+    update(sessionId, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tcS',
+      status: 'completed',
+      content: [
+        { type: 'content', content: { type: 'text', text: 'a picture' } },
+        {
+          type: 'content',
+          content: {
+            type: 'image',
+            mimeType: 'image/png',
+            data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==',
+          },
+        },
+      ],
+    })
+    chunk(sessionId, 'here it is')
+    send({ id, result: { stopReason: 'end_turn' } })
+    return
+  }
+  if (text.includes('subagent')) {
+    const sub = (value: Json, tool?: string) => ({
+      ...value,
+      _meta: { claudeCode: { parentToolUseId: 'tcA', ...(tool !== undefined && { toolName: tool }) } },
+    })
+    chunk(sessionId, 'sending an explorer')
+    update(sessionId, {
+      _meta: { claudeCode: { toolName: 'Agent' } },
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tcA',
+      title: 'look around',
+      kind: 'think',
+      status: 'in_progress',
+      rawInput: { subagent_type: 'Explore', description: 'look around', prompt: 'find it' },
+    })
+    update(sessionId, sub({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'find it' } }))
+    update(
+      sessionId,
+      sub(
+        { sessionUpdate: 'tool_call', toolCallId: 'tcB', title: 'grep Invoice', kind: 'search', status: 'completed' },
+        'Grep',
+      ),
+    )
+    update(sessionId, sub({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'found ' } }))
+    chunk(sessionId, ' (waiting)')
+    update(sessionId, sub({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '3 places' } }))
+    if (text.includes('slow')) {
+      await new Promise<void>((resolve) => {
+        cancel = () => {
+          resolve()
+        }
+        setTimeout(resolve, 10_000)
+      })
+      send({ id, result: { stopReason: 'cancelled' } })
+      return
+    }
+    update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'tcA', status: 'completed' })
+    chunk(sessionId, 'done')
+    send({ id, result: { stopReason: 'end_turn' } })
+    return
+  }
+  if (text.includes('slow')) {
+    chunk(sessionId, 'working')
+    const steered = await new Promise<boolean>((resolve) => {
+      cancel = resolve
+      setTimeout(() => {
+        resolve(false)
+      }, 10_000)
+    })
+    send({ id, result: { stopReason: steered ? 'end_turn' : 'cancelled' } })
+    return
+  }
+  if (text.includes('fs')) {
+    const answer = await ask('fs/read_text_file', { sessionId, path: '/etc/hosts' })
+    chunk(sessionId, answer.error === undefined ? 'read it' : 'no fs')
+    send({ id, result: { stopReason: 'end_turn' } })
+    return
+  }
+  chunk(sessionId, 'echo: ')
+  chunk(sessionId, text)
+  update(sessionId, { sessionUpdate: 'usage_update', used: 10, size: 1000 })
+  remember(sessionId, { prompt: text, reply: `echo: ${text}` })
+  send({ id, result: { stopReason: 'end_turn' } })
+}
+
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line) as Json
+  const { id, method } = message
+  const params = (message.params ?? {}) as Json
+  if (method === undefined && typeof id === 'number') {
+    asked.get(id)?.(message)
+    asked.delete(id)
+    return
+  }
+  switch (method) {
+    case 'initialize':
+      send({
+        id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            ...(process.env.FAKE_ACP_PLAIN !== '1' && { promptCapabilities: { image: true, embeddedContext: true } }),
+          },
+          authMethods: [],
+          ...(process.env.FAKE_ACP_PLAIN !== '1' && { _meta: { steering: { supported: true } } }),
+        },
+      })
+      break
+    case 'session/new':
+      instructions = instructionsOf(params)
+      send({ id, result: { sessionId: `s${String(process.pid)}`, modes: MODES, configOptions: configOptions() } })
+      // As claude-agent-acp does: the commands come after the session.
+      update(`s${String(process.pid)}`, {
+        sessionUpdate: 'available_commands_update',
+        availableCommands: [
+          { name: 'compact', description: 'Clear the history but keep a summary', input: { hint: 'what to keep' } },
+          { name: 'review', description: 'Review the changes', input: null },
+          { description: 'nameless, left out' },
+        ],
+      })
+      break
+    case 'session/load': {
+      instructions = instructionsOf(params)
+      const sessionId = String(params.sessionId)
+      for (const past of history(sessionId)) {
+        update(sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: past.prompt } })
+        chunk(sessionId, past.reply)
+      }
+      send({ id, result: { modes: MODES } })
+      break
+    }
+    case 'session/set_config_option': {
+      const key = String(params.configId)
+      if (key !== 'model' && key !== 'effort') {
+        send({ id, error: { code: -32602, message: `no option ${key}` } })
+        break
+      }
+      options[key] = String(params.value)
+      // An effort change follows a model change, as Claude's adapter does.
+      if (key === 'model') options.effort = 'high'
+      update(String(params.sessionId), { sessionUpdate: 'config_option_update', configOptions: configOptions() })
+      send({ id, result: { configOptions: configOptions() } })
+      break
+    }
+    case 'session/set_mode':
+      update(String(params.sessionId), { sessionUpdate: 'current_mode_update', currentModeId: params.modeId })
+      send({ id, result: {} })
+      break
+    case 'session/prompt': {
+      const blocks = (params.prompt ?? []) as {
+        type?: string
+        text?: string
+        mimeType?: string
+        resource?: { uri?: string; text?: string; blob?: string }
+      }[]
+      const said = (b: (typeof blocks)[number]): string => {
+        if (b.type === 'image') return `[${b.mimeType ?? 'image'}]`
+        if (b.type === 'resource')
+          return `[${b.resource?.uri ?? ''}: ${b.resource?.text ?? `${String(Buffer.from(b.resource?.blob ?? '', 'base64').length)} bytes`}]`
+        return b.text ?? ''
+      }
+      const words = blocks.map(said).join('')
+      void prompt(id, String(params.sessionId), words)
+      break
+    }
+    case 'session/cancel':
+      cancel?.(false)
+      break
+    case '_session/steering': {
+      if (turn === undefined) {
+        send({ id, result: { outcome: 'promptRequired', reason: 'noRunningTurn' } })
+        break
+      }
+      const blocks = (params.prompt ?? []) as { text?: string }[]
+      send({ id, result: { outcome: 'injected' } })
+      chunk(String(params.sessionId), `steered: ${blocks.map((b) => b.text ?? '').join('')}`)
+      cancel?.(true)
+      break
+    }
+    default:
+      if (id !== undefined) send({ id, error: { code: -32601, message: `no ${String(method)}` } })
+  }
+})
