@@ -565,6 +565,7 @@ agents: {
   list(): AgentView[]
   get(id: string, from?: number): Promise<{ agent: AgentView; entries: Entry[] }>
   subscribe(listener: (event: AgentEvent) => void): () => void
+  image(id: string, index: number, n?: number): Promise<{ mimeType: string; data: string }>
   found(): Promise<void>
 }
 ```
@@ -572,7 +573,8 @@ agents: {
 The ACP agents, for a module that keeps or shows their conversations (the journal records them): `list()` and `get()`
 are what `agent.list` and `agent.get` answer (`get` rejects with `statusCode` 404 for an agent that is not there),
 `subscribe()` gives every change as the `agent.events` WebSocket sends it and returns the function that removes the
-listener, and `found()` resolves when the agents herdr-core keeps have been found again after the last connect, so
+listener, `image()` is what `agent.image` answers (the `n`-th picture, from 0, of the tool call at entry `index`, its
+bytes in base64; it rejects with `statusCode` 404 for an agent or a picture that is not there), and `found()` resolves when the agents herdr-core keeps have been found again after the last connect, so
 that `list()` is whole.
 
 ## Events

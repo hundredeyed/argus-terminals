@@ -13,7 +13,7 @@ import type { ArgusApp, ArgusModule } from 'argus'
 
 import { agentRoutes, hcHost } from './agent-routes.ts'
 import { Agents } from './agents.ts'
-import type { AgentEvent, AgentView, Entry } from './agents.ts'
+import type { AgentEvent, AgentView, Entry, PromptImage } from './agents.ts'
 import { EXAMPLES } from './examples.ts'
 import { Hc, HcError, isObject } from './hc.ts'
 import { answerOf, methodsOf } from './openrpc.ts'
@@ -101,6 +101,9 @@ export interface AgentsApi {
   get(id: string, from?: number): Promise<{ agent: AgentView; entries: Entry[] }>
   // Calls listener for every change (as the agent.events WebSocket sends them). Answers the function that removes it.
   subscribe(listener: (event: AgentEvent) => void): () => void
+  // A picture a tool call gave, as agent.image gives it: the n-th of the entry at index, its bytes in base64; rejects
+  // (statusCode 404) for an agent or a picture that is not there.
+  image(id: string, index: number, n?: number): Promise<PromptImage>
   // Resolves when the agents herdr-core keeps have been found again (after the last connect): list() is whole then.
   found(): Promise<void>
 }
@@ -298,6 +301,7 @@ const terminals: ArgusModule<TerminalsApi, TerminalsSettings> = async (app, conf
       list: () => agents.list(),
       get: (id, from) => agents.get(id, from),
       subscribe: (listener) => agents.subscribe(listener),
+      image: (id, index, n = 0) => agents.image(id, index, n),
       found: () => found,
     },
   }
