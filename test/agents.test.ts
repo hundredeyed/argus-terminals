@@ -12,7 +12,7 @@ import { afterEach, test } from 'node:test'
 import type { FastifyInstance } from 'fastify'
 
 import { buildServer } from '../../../src/server.ts'
-import { TOKEN, auth, testConfig, within } from '../../../test/helpers.ts'
+import { auth, onlyModules, testConfig, TOKEN, within } from '../../../test/helpers.ts'
 import { Agents } from '../agents.ts'
 import type { AgentEvent, AgentHost, Entry, TerminalFacts } from '../agents.ts'
 import type { Attachment } from '../streams.ts'
@@ -144,6 +144,7 @@ function setup(): { host: ReturnType<typeof localHost>; root: string; agents: ()
       {
         fake: { argv: [process.execPath, FAKE] },
         plain: { argv: [process.execPath, FAKE], env: { FAKE_ACP_PLAIN: '1' } },
+        tools: { argv: [process.execPath, FAKE], env: { FAKE_ACP_MCP: '1' } },
       },
       quiet,
     )
@@ -582,6 +583,71 @@ test("a tool call's picture is kept out of its entry, which says its type and si
   await check(again)
 })
 
+// What an entry says, when it is one that says something.
+const said = (entry: Entry | undefined): string | undefined =>
+  entry !== undefined && 'text' in entry ? entry.text : undefined
+
+test("MCP over ACP: a session opened while a module serves is told of Argus's server; its requests reach the handler", async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const calls: { agent: string; message: Record<string, unknown> }[] = []
+  // Without a handler, or with an adapter that takes no servers over ACP, the session gets none.
+  const before = await manager.start({ kind: 'tools', cwd: root })
+  manager.prompt(before.id, 'mcp please')
+  await until(async () => (await lastTurn(manager, before.id)) === 'end_turn', 'the first turn ended')
+  assert.equal(said((await entriesOf(manager, before.id)).at(1)), 'no mcp')
+  assert.equal(before.mcp, true)
+
+  const stop = manager.serveMcp(async ({ agent, message }) => {
+    calls.push({ agent: agent.id, message })
+    return { result: { content: [{ type: 'text', text: `hello ${agent.name}` }] } }
+  })
+  const plain = await manager.start({ kind: 'plain', cwd: root })
+  assert.equal(plain.mcp, false)
+  manager.prompt(plain.id, 'mcp please')
+  await until(async () => (await lastTurn(manager, plain.id)) === 'end_turn', 'the plain turn ended')
+  assert.equal(said((await entriesOf(manager, plain.id)).at(1)), 'no mcp')
+
+  const { id, name } = await manager.start({ kind: 'tools', cwd: root, name: 'helper' })
+  manager.prompt(id, 'mcp please')
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the tools turn ended')
+  assert.equal(
+    said((await entriesOf(manager, id)).at(1)),
+    `mcp: {"result":{"content":[{"type":"text","text":"hello ${name}"}]}}`,
+  )
+  const [call, ...more] = calls
+  assert.ok(call !== undefined)
+  assert.equal(more.length, 0)
+  assert.equal(call.agent, id)
+  assert.deepEqual(
+    { ...call.message, sessionId: undefined },
+    {
+      serverId: 'argus',
+      requestId: 'q1',
+      method: 'tools/call',
+      params: {
+        name: 'echo',
+        arguments: { said: 'mcp please' },
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' },
+      },
+      sessionId: undefined,
+    },
+  )
+  // A handler that throws gives the agent an error, and the turn goes on.
+  stop()
+  const failing = manager.serveMcp(async () => {
+    throw new Error('broken')
+  })
+  const again = await manager.start({ kind: 'tools', cwd: root })
+  manager.prompt(again.id, 'mcp please')
+  await until(async () => (await lastTurn(manager, again.id)) === 'end_turn', 'the failing turn ended')
+  assert.equal(
+    said((await entriesOf(manager, again.id)).at(1)),
+    'mcp: {"code":-32603,"message":"the MCP request failed"}',
+  )
+  failing()
+})
+
 test('commands: the slash commands the agent announces, with their hints', async () => {
   const { root, agents } = setup()
   const manager = agents()
@@ -603,11 +669,9 @@ test('the routes: the kinds, and refusals in Fastify’s shape', async () => {
   const app: FastifyInstance = await buildServer({
     config: testConfig({
       modulesDir: path.join(import.meta.dirname, '..', '..'),
-      modules: {
-        hello: { enabled: false, settings: {} },
-        notes: { enabled: false, settings: {} },
-        terminals: { enabled: true, settings: { socket: fake.socket, reconnectMs: 100 } },
-      },
+      modules: onlyModules(path.join(import.meta.dirname, '..', '..'), {
+        terminals: { socket: fake.socket, reconnectMs: 100 },
+      }),
     }),
     token: TOKEN,
   })

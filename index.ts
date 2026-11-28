@@ -13,7 +13,7 @@ import type { ArgusApp, ArgusModule } from 'argus'
 
 import { agentRoutes, hcHost } from './agent-routes.ts'
 import { Agents } from './agents.ts'
-import type { AgentEvent, AgentView, Entry, PromptImage } from './agents.ts'
+import type { AgentEvent, AgentView, Entry, McpHandler, PromptImage } from './agents.ts'
 import { EXAMPLES } from './examples.ts'
 import { Hc, HcError, isObject } from './hc.ts'
 import { answerOf, methodsOf } from './openrpc.ts'
@@ -24,6 +24,7 @@ import type { Attachment, AttachParams, EventFilter, EventStream } from './strea
 export type { Attachment, AttachParams, EventFilter, EventStream }
 /** @public (knip: what a module that needs terminals catches from its calls: `err.kind`, `err.message`) */
 export type { HcError }
+export type { AgentView, Entry, McpCall, McpHandler } from './agents.ts'
 
 export const settings = Type.Object(
   {
@@ -104,6 +105,10 @@ export interface AgentsApi {
   // A picture of a prompt or of a tool call, as agent.image gives it: the n-th of the entry at index, its bytes in
   // base64; rejects (statusCode 404) for an agent or a picture that is not there.
   image(id: string, index: number, n?: number): Promise<PromptImage>
+  // Serves the MCP requests agents send over ACP (MCP-over-ACP): from now on a session that opens, of an agent whose
+  // adapter takes servers over ACP (its mcp), is told of Argus's MCP server, and each request it sends (mcp/message)
+  // goes to handler with the agent that sent it. Returns the function that stops it. One handler at a time.
+  serveMcp(handler: McpHandler): () => void
   // Resolves when the agents herdr-core keeps have been found again (after the last connect): list() is whole then.
   found(): Promise<void>
 }
@@ -310,6 +315,7 @@ const terminals: ArgusModule<TerminalsApi, TerminalsSettings> = async (app, conf
       get: (id, from) => agents.get(id, from),
       subscribe: (listener) => agents.subscribe(listener),
       image: (id, index, n = 0) => agents.image(id, index, n),
+      serveMcp: (handler) => agents.serveMcp(handler),
       found: () => found,
     },
   }

@@ -199,7 +199,7 @@ curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/
 
 ```json
 { "agent": { "id": "a1b2c3d4", "name": "reviewer", "kind": "claude", "cwd": "/home/me/app", "terminal": "t9",
-  "state": "live", "busy": false, "images": true, "files": true, "steering": true,
+  "state": "live", "busy": false, "images": true, "files": true, "steering": true, "mcp": true,
   "sessionId": "f5f1a932-8123-4a3b-9e32-b9703843d1c5", "mode": "default",
   "modes": [{ "id": "default", "name": "Default" }, { "id": "acceptEdits", "name": "Accept Edits" }],
   "options": [{ "id": "effort", "name": "Effort", "type": "select", "currentValue": "high",
@@ -572,6 +572,7 @@ agents: {
   subscribe(listener: (event: AgentEvent) => void): () => void
   image(id: string, index: number, n?: number): Promise<{ mimeType: string; data: string }>
   found(): Promise<void>
+  serveMcp(handler: (call: { agent: AgentView; message: Record<string, unknown> }) => Promise<Record<string, unknown>>): () => void
 }
 ```
 
@@ -579,8 +580,17 @@ The ACP agents, for a module that keeps or shows their conversations (the journa
 are what `agent.list` and `agent.get` answer (`get` rejects with `statusCode` 404 for an agent that is not there),
 `subscribe()` gives every change as the `agent.events` WebSocket sends it and returns the function that removes the
 listener, `image()` is what `agent.image` answers (the `n`-th picture, from 0, of the prompt or tool call at entry `index`, its
-bytes in base64; it rejects with `statusCode` 404 for an agent or a picture that is not there), and `found()` resolves when the agents herdr-core keeps have been found again after the last connect, so
-that `list()` is whole.
+bytes in base64; it rejects with `statusCode` 404 for an agent or a picture that is not there), `found()` resolves when the agents herdr-core keeps have been found again after the last connect, so
+that `list()` is whole, and `serveMcp()` gives agents MCP tools over their own ACP connection (MCP-over-ACP, an ACP
+draft): while a handler is registered, a session that opens (`session/new`, or `session/load` on a resume) of an agent
+whose adapter advertises `mcpCapabilities.acp` (the agent's `mcp`) is told of one MCP server,
+`{ "type": "acp", "name": "argus", "serverId": "argus" }`, and every `mcp/message` request the agent then sends goes to
+the handler with the agent it came from (`agent`, from the connection itself) and the request's params as sent
+(`message`: `serverId`, `requestId`, `method`, `params`, `sessionId`, `toolCallId`). What the handler resolves to is
+the agent's answer (`{ result }` or `{ error }`); a handler that throws is logged as `an MCP request of an agent
+failed` and answered with the error `-32603`. One handler at a time (a second replaces the first); it returns the
+function that stops it. A request seen while the files are read again after a restart is refused, as any request
+then is. The agents module serves Argus's tools this way.
 
 ## Events
 

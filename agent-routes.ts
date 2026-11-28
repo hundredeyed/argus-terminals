@@ -114,6 +114,10 @@ const AgentView = Type.Object(
       description:
         'The agent takes a prompt while its turn is on, into that turn (the _session/steering extension): agent.prompt is not refused while busy.',
     }),
+    mcp: Type.Boolean({
+      description:
+        "The agent's adapter takes MCP servers over ACP (mcpCapabilities.acp): a module that serves tools to agents reaches it, from a session opened while that module served.",
+    }),
     sessionId: Type.Optional(Type.String()),
     title: Type.Optional(Type.String()),
     mode: Type.Optional(Type.String()),
@@ -170,6 +174,7 @@ const AgentView = Type.Object(
         images: true,
         files: true,
         steering: true,
+        mcp: true,
         sessionId: 'f5f1a932-8123-4a3b-9e32-b9703843d1c5',
         mode: 'default',
         modes: [{ id: 'default', name: 'Default' }],

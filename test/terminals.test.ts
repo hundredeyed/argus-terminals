@@ -10,7 +10,7 @@ import { Ajv } from 'ajv'
 import type { FastifyInstance } from 'fastify'
 
 import { buildServer } from '../../../src/server.ts'
-import { TOKEN, auth, makeModules, status, testConfig, within } from '../../../test/helpers.ts'
+import { auth, makeModules, onlyModules, status, testConfig, TOKEN, within } from '../../../test/helpers.ts'
 import { EXAMPLES } from '../examples.ts'
 import { socketPath } from '../index.ts'
 import { methodsOf } from '../openrpc.ts'
@@ -40,11 +40,15 @@ async function start(socket: string, extra: { modulesDir?: string } = {}): Promi
   const app = await buildServer({
     config: testConfig({
       modulesDir: extra.modulesDir ?? MODULES,
-      modules: {
-        hello: { enabled: false, settings: {} },
-        notes: { enabled: false, settings: {} },
-        terminals: { enabled: true, settings: { socket, reconnectMs: 100 } },
-      },
+      // In the repository's modules folder only terminals runs; a test's own folder runs what it holds.
+      modules:
+        extra.modulesDir === undefined
+          ? onlyModules(MODULES, { terminals: { socket, reconnectMs: 100 } })
+          : {
+              hello: { enabled: false, settings: {} },
+              notes: { enabled: false, settings: {} },
+              terminals: { enabled: true, settings: { socket, reconnectMs: 100 } },
+            },
     }),
     token: TOKEN,
   })

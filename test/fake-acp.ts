@@ -8,6 +8,9 @@
 //               which it answers "steered: <prompt>" and ends the turn with
 //   die         exits at once, in the middle of its turn
 //   fs          asks the client to read a file (which this client does not offer)
+//   mcp         calls the tool echo of the client's MCP server over ACP (mcp/message) and says what came back, or
+//               "no mcp" when the session was opened without one
+// With FAKE_ACP_MCP=1 it takes MCP servers over ACP (mcpCapabilities.acp).
 //   otherwise   answers "echo: <prompt>" in two pieces, an image in the prompt written as [<its mimeType>] and a file
 //               as [<its uri>: <its text, or its bytes' count>]
 // With FAKE_ACP_PLAIN=1 it takes neither pictures nor files (no promptCapabilities).
@@ -91,6 +94,10 @@ let cancel: ((steered: boolean) => void) | undefined
 let turn: unknown
 // The system prompt the session was opened with (systemPrompt of session/new or session/load).
 let instructions = ''
+// The MCP servers over ACP the session was opened with ("type": "acp" in mcpServers).
+let mcpServers: Json[] = []
+const mcpServersOf = (params: Json): Json[] =>
+  Array.isArray(params.mcpServers) ? (params.mcpServers as Json[]).filter((server) => server.type === 'acp') : []
 const instructionsOf = (params: Json): string => {
   const given = params.systemPrompt as { mode?: string; content?: { text?: string }[] } | undefined
   return given === undefined ? '' : `${given.mode ?? ''}: ${(given.content ?? []).map((c) => c.text ?? '').join('')}`
@@ -234,6 +241,26 @@ async function prompt(id: unknown, sessionId: string, text: string): Promise<voi
     send({ id, result: { stopReason: steered ? 'end_turn' : 'cancelled' } })
     return
   }
+  if (text.includes('mcp')) {
+    const [server] = mcpServers
+    if (server === undefined) chunk(sessionId, 'no mcp')
+    else {
+      const answer = await ask('mcp/message', {
+        serverId: server.serverId,
+        requestId: 'q1',
+        method: 'tools/call',
+        params: {
+          name: 'echo',
+          arguments: { said: text },
+          _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' },
+        },
+        sessionId,
+      })
+      chunk(sessionId, `mcp: ${JSON.stringify(answer.result ?? answer.error)}`)
+    }
+    send({ id, result: { stopReason: 'end_turn' } })
+    return
+  }
   if (text.includes('fs')) {
     const answer = await ask('fs/read_text_file', { sessionId, path: '/etc/hosts' })
     chunk(sessionId, answer.error === undefined ? 'read it' : 'no fs')
@@ -264,6 +291,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
           protocolVersion: 1,
           agentCapabilities: {
             loadSession: true,
+            ...(process.env.FAKE_ACP_MCP === '1' && { mcpCapabilities: { acp: true } }),
             ...(process.env.FAKE_ACP_PLAIN !== '1' && { promptCapabilities: { image: true, embeddedContext: true } }),
           },
           authMethods: [],
@@ -273,6 +301,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       break
     case 'session/new':
       instructions = instructionsOf(params)
+      mcpServers = mcpServersOf(params)
       send({ id, result: { sessionId: `s${String(process.pid)}`, modes: MODES, configOptions: configOptions() } })
       // As claude-agent-acp does: the commands come after the session.
       update(`s${String(process.pid)}`, {
@@ -286,6 +315,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       break
     case 'session/load': {
       instructions = instructionsOf(params)
+      mcpServers = mcpServersOf(params)
       const sessionId = String(params.sessionId)
       for (const past of history(sessionId)) {
         update(sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: past.prompt } })

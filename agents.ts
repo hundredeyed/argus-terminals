@@ -188,6 +188,9 @@ export interface AgentView {
   files: boolean
   // The agent takes a prompt while its turn is on, into that turn (the _session/steering extension).
   steering: boolean
+  // The agent's adapter takes MCP servers over ACP (mcpCapabilities.acp): a module that serves tools to agents
+  // (serveMcp) reaches it, from a session opened while that module served.
+  mcp: boolean
   sessionId?: string
   title?: string
   mode?: string
@@ -242,6 +245,20 @@ const STEERING = '_session/steering'
 // How long the module waits for the agent to answer initialize, session/new and the like.
 const SETUP_MS = 120_000
 
+/** One MCP request an agent sent over ACP (`mcp/message`), for the module that serves agents' tools. */
+export interface McpCall {
+  // The agent that asked: who it is is the ACP connection itself, not anything the request says.
+  agent: AgentView
+  // The `mcp/message` params as the agent sent them: serverId, requestId, method, params, sessionId?, toolCallId?.
+  message: Json
+}
+
+/** Serves one MCP request: resolves to the outcome the agent gets, `{ result }` or `{ error: { code, message } }`. */
+export type McpHandler = (call: McpCall) => Promise<Json>
+
+// The MCP server the agents are told of (MCP-over-ACP, `"type": "acp"`); its id is ours, one per connection.
+const MCP_SERVER = { type: 'acp', name: 'argus', serverId: 'argus' }
+
 class Agent {
   readonly id: string
   readonly kind: string
@@ -255,6 +272,7 @@ class Agent {
   images = false
   files = false
   steering = false
+  mcp = false
   sessionId: string | undefined
   title: string | undefined
   mode: string | undefined
@@ -275,6 +293,7 @@ class Agent {
   readonly #requests = new Map<string, { method: string; params: Json }>()
   // The agent's requests this side answered, by id.
   readonly #answered = new Set<string>()
+  readonly #serving: () => McpHandler | undefined
   readonly #waiters = new Map<string, Waiter>()
   readonly #tools = new Map<string, number>()
   // The pictures of prompts and those tool calls gave, by the entry's index: kept out of the entries, which go out
@@ -319,10 +338,13 @@ class Agent {
       terminal: string
       state: AgentView['state']
     },
+    // The handler a module registered with serveMcp, if any, when a session opens or a request comes.
+    mcp: () => McpHandler | undefined = () => undefined,
   ) {
     this.#host = host
     this.#emit = emit
     this.#log = log
+    this.#serving = mcp
     this.id = init.id
     this.kind = init.kind
     this.name = init.name
@@ -346,6 +368,7 @@ class Agent {
       images: this.images,
       files: this.files,
       steering: this.steering,
+      mcp: this.mcp,
       ...(this.sessionId !== undefined && { sessionId: this.sessionId }),
       ...(this.title !== undefined && { title: this.title }),
       ...(this.mode !== undefined && { mode: this.mode }),
@@ -568,7 +591,7 @@ class Agent {
     if (resume === undefined) {
       await this.request('session/new', {
         cwd: this.cwd,
-        mcpServers: [],
+        mcpServers: this.#mcpServers(),
         ...(systemPrompt !== undefined && { systemPrompt }),
       })
     } else {
@@ -576,12 +599,17 @@ class Agent {
       await this.request('session/load', {
         sessionId: resume,
         cwd: this.cwd,
-        mcpServers: [],
+        mcpServers: this.#mcpServers(),
         ...(systemPrompt !== undefined && { systemPrompt }),
       })
     }
     this.state = 'live'
     this.#changed()
+  }
+
+  // Argus's MCP server, when a module serves agents' tools and the adapter takes servers over ACP; else none.
+  #mcpServers(): Json[] {
+    return this.mcp && this.#serving() !== undefined ? [MCP_SERVER] : []
   }
 
   prompt(words: string, images: PromptImage[] = [], files: PromptFile[] = []): void {
@@ -718,6 +746,7 @@ class Agent {
         const prompts = isJson(capabilities.promptCapabilities) ? capabilities.promptCapabilities : {}
         this.images = prompts.image === true
         this.files = prompts.embeddedContext === true
+        this.mcp = isJson(capabilities.mcpCapabilities) && capabilities.mcpCapabilities.acp === true
         const extensions = metaOf(result)
         this.steering = isJson(extensions.steering) && extensions.steering.supported === true
         // A new run of the agent: the prompts sent before it belong to the runs before, and a turn the last run left
@@ -799,10 +828,28 @@ class Agent {
       this.#changed()
       return
     }
+    // An MCP request to Argus's server: served live, by the module that serves agents' tools. One seen while the files
+    // are read again after a restart is owed an answer like any other request, and refused.
+    const handler = this.#serving()
+    if (method === 'mcp/message' && isJson(params) && handler !== undefined && !this.#replaying) {
+      if (this.#answered.has(id) || this.state === 'finished' || this.#attachment === undefined) return
+      void this.#serveMcp(id, handler, params)
+      return
+    }
     // Nothing else was offered in initialize (no fs, no terminal): say so, unless it was said before a restart.
     if (this.#answered.has(id) || this.state === 'finished') return
     if (this.#attachment === undefined) this.#owed.set(id, method)
     else this.#refuse(id, -32601, `${method} is not supported by this client`)
+  }
+
+  async #serveMcp(id: string, handler: McpHandler, message: Json): Promise<void> {
+    try {
+      const outcome = await handler({ agent: this.view(), message })
+      if (!this.#answered.has(id)) this.answer(id, outcome)
+    } catch (err) {
+      this.#log.warn({ err, agent: this.id }, 'an MCP request of an agent failed')
+      if (!this.#answered.has(id)) this.#refuse(id, -32603, 'the MCP request failed')
+    }
   }
 
   // What a tool call gave: its pictures are taken out (a screenshot is 100 KB of base64 that would ride along with
@@ -1116,8 +1163,20 @@ export class Agents {
     }
   }
 
+  // The handler of the MCP requests agents send over ACP, registered by the module that serves their tools.
+  #mcp: McpHandler | undefined
+
+  /** Serves the MCP requests agents send over ACP; sessions opened from now on are told of Argus's server. Returns the
+   * function that stops it. One handler at a time: a second replaces the first. */
+  serveMcp(handler: McpHandler): () => void {
+    this.#mcp = handler
+    return () => {
+      if (this.#mcp === handler) this.#mcp = undefined
+    }
+  }
+
   #make(init: ConstructorParameters<typeof Agent>[3]): Agent {
-    const agent = new Agent(this.#host, this.#emit, this.#log, init)
+    const agent = new Agent(this.#host, this.#emit, this.#log, init, () => this.#mcp)
     this.#agents.set(agent.id, agent)
     return agent
   }
