@@ -1,6 +1,6 @@
 {
   "name": "argus-terminals",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": true,
   "description": "Terminals that stay alive, from herdr-core: every hc method over HTTP, a terminal's screen and the terminals' changes over WebSockets, and the same for other modules.",
   "repository": {
@@ -20,7 +20,7 @@
   },
   "argus": {
     "name": "terminals",
-    "core": "^0.2.0",
+    "core": "^0.2.1",
     "updated": "2026-11-28"
   }
 }

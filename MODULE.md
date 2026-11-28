@@ -722,6 +722,10 @@ machine, and the module never deletes it.
 A browser passes the token in the `Sec-WebSocket-Protocol` header, which the server never echoes back. The module
 logs the socket's path and why a connection failed, never what goes through it.
 
+AI agents (through the gateway that gives them the routes marked `schema.agent`) may call only `server.status` and
+`templates.list` (`read`; `AGENT_METHODS` in `index.ts`). Every other route runs code, touches files, terminals,
+machines or the daemon, or acts on other agents, and is not open to them.
+
 ## Not for
 
 - Isolation: every program runs as the same user, with that user's files and keys. For an untrusted task, use a

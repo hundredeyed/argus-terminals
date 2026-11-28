@@ -184,6 +184,13 @@ const Refusal = Type.Object(
 
 // The calls herdr-core can give up on $/cancelRequest.
 const CANCELLABLE = new Set(['machine.exec', 'terminal.put', 'terminal.send'])
+// The herdr-core methods AI agents may call (schema.agent), by the operator's review: only what reads and cannot be
+// misused. Every other method runs code, touches files, terminals, machines or the daemon, or acts on other agents,
+// whose screens and prompts reach agents through the peer tools instead.
+const AGENT_METHODS = new Map<string, 'read' | 'write'>([
+  ['server.status', 'read'],
+  ['templates.list', 'read'],
+])
 // The calls that carry file contents: their bodies may be up to herdr-core's frame limit, not the server's 1 MiB.
 const LARGE_BODIES = new Set(['terminal.put', 'file.write', 'file.edit', 'machine.exec', 'doc.set'])
 const MAX_BODY = 16 << 20
@@ -198,6 +205,7 @@ function addRoute(app: ArgusApp, hc: Hc, method: Method, answered: (call: Call) 
     {
       schema: {
         description: method.description,
+        ...(AGENT_METHODS.has(method.name) && { agent: AGENT_METHODS.get(method.name) }),
         body: bodySchema,
         response: { 200: answerSchema, '4xx': Refusal, '5xx': Refusal },
       },
