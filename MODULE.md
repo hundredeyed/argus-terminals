@@ -51,7 +51,9 @@ once per call and parse its output, or implement the socket protocol, the framin
   `agent.start` runs it in a terminal of its own through a small shell script: the terminal goes into raw mode (so it
   passes bytes unchanged), and both directions are copied as they pass to files beside the agent, on its machine:
   `~/.local/state/argus-agents/<id>/in.jsonl` (what was sent to it) and `out.jsonl` (what it wrote), with its stderr
-  in `err.log`. The module types into the terminal through an attach and reads the agent's messages from `out.jsonl`;
+  in `err.log`. The module types into the terminal through an attach and reads the agent's messages from `out.jsonl`
+  by bytes, from where it left off (`tail -c` through `machine.exec`, whatever the file's size; a line over 8 MB is passed
+  over); an agent whose files cannot be read says so in its `error`;
   everything it knows about an agent is rebuilt from the two files, so a restart of the Argus server loses nothing.
   The terminal carries the labels `argus.agent` (the agent's id), `argus.kind`, `argus.dir` and `argus.name` (the
   agent's name), by which the module finds its agents again, and their names, when herdr-core connects.
@@ -273,7 +275,9 @@ way, by the index of the prompt's entry.
 A prompt sent while a turn is on goes into that turn when the agent's `steering` is true (Claude's adapter: the
 `_session/steering` extension, as Claude Code takes what is typed while it works): the agent reads it between its
 steps, and the prompt's entry comes once it has taken it. Had the turn just ended, the prompt starts a turn of its own.
-An agent without steering refuses it with 409 `TERMINALS_AGENT_BUSY`.
+Such a prompt is answered once the agent has said it took it (at once, as a rule); an agent that says nothing in 15 s
+has not taken it: 504 `TERMINALS_AGENT_NOT_TAKEN`, and the prompt is not sent again. An agent without steering refuses
+it with 409 `TERMINALS_AGENT_BUSY`.
 
 `agent.cancel` stops the turn (`stopReason` `cancelled`). `agent.mode` switches the mode. `options` in the agent are its
 session settings as the agent gives them (ACP `configOptions`: model, effort, mode, ...), each `{id, name, category,

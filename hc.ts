@@ -103,9 +103,24 @@ export class Hc {
     this.#lost('the connection was closed')
   }
 
-  // A JSON-RPC call on channel 0.
-  call(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
-    return this.begin(method, params).result
+  // A JSON-RPC call on channel 0. With `ms`, one not answered by then is given up (and the daemon asked to give it
+  // up too): a caller that runs calls one after another is not held forever by one.
+  call(method: string, params: Record<string, unknown> = {}, ms?: number): Promise<unknown> {
+    const { id, result } = this.begin(method, params)
+    if (ms === undefined) return result
+    let timer: NodeJS.Timeout | undefined
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const settle = this.#calls.get(id)
+        if (settle === undefined) return
+        this.#calls.delete(id)
+        this.cancel(id)
+        reject(new HcError('timeout', `${method} got no answer in ${String(ms)} ms`))
+      }, ms)
+    })
+    return Promise.race([result, late]).finally(() => {
+      clearTimeout(timer)
+    })
   }
 
   // A call, with its id, so that it can be cancelled.

@@ -2,7 +2,7 @@
 // stdout), kept alive by herdr-core. Each agent runs in a terminal of its own, through a small shell script: the
 // terminal is put in raw mode, so it passes bytes unchanged, and both directions are copied to files beside the agent
 // (`in.jsonl`, what was sent to it; `out.jsonl`, what it wrote). The module writes to the agent through an attach and
-// reads its messages from `out.jsonl` (file.read), using the attach's output only as the signal that something came.
+// reads its messages from `out.jsonl` (by bytes, AgentHost.read), using the attach's output only as the signal that something came.
 // Everything this module knows about an agent is rebuilt from those two files, so a restart of the Argus server
 // loses nothing: the agent kept running in herdr-core, and the files hold every message, answered or not.
 import { randomBytes } from 'node:crypto'
@@ -48,8 +48,10 @@ export interface AgentHost {
     labels: Record<string, string>
   }): Promise<string>
   attach(terminal: string): Promise<Attachment>
-  // The complete lines of a file from line `from` (1-based) on; none when the file is not there yet.
-  read(file: string, on: string | undefined, from: number): Promise<string[]>
+  // The complete lines of a file from byte `from` (0-based) on, some or all of them, and the byte after the last one
+  // given; none, and `next` = `from`, when there is nothing more yet or the file is not there yet. A line too long to
+  // read is passed over: no lines, `next` past it, and `skipped` its length.
+  read(file: string, on: string | undefined, from: number): Promise<{ lines: string[]; next: number; skipped?: number }>
   home(on: string | undefined): Promise<string>
   terminals(): Promise<TerminalFacts[]>
   get(terminal: string): Promise<TerminalFacts | null>
@@ -244,6 +246,8 @@ const STEERING = '_session/steering'
 
 // How long the module waits for the agent to answer initialize, session/new and the like.
 const SETUP_MS = 120_000
+// How long a prompt sent during a turn waits for the agent to say it took it: it answers at once, in its turn or not.
+const STEER_MS = 15_000
 
 /** One MCP request an agent sent over ACP (`mcp/message`), for the module that serves agents' tools. */
 export interface McpCall {
@@ -305,9 +309,13 @@ class Agent {
   readonly #owed = new Map<string, string>()
   #run = randomBytes(4).toString('hex')
   #seq = 0
-  #lines = 0 // lines of out.jsonl handled
+  #read = 0 // bytes of out.jsonl handled
   #loaded = false
   #reading: Promise<void> = Promise.resolve()
+  // A read asked for and not started yet: whoever else asks waits for that one.
+  #queued: Promise<void> | undefined
+  // The reader failed: said in `error` until a read goes through again.
+  #readFailed = false
   #attachment: Attachment | undefined
   #timers = new Set<NodeJS.Timeout>()
   #closed = false
@@ -411,7 +419,13 @@ class Agent {
   async load(): Promise<void> {
     if (this.#loaded) return
     this.#loaded = true
-    const sent = await this.#host.read(`${this.dir}/in.jsonl`, this.on, 1)
+    const sent: string[] = []
+    for (let at = 0; ;) {
+      const { lines, next } = await this.#host.read(`${this.dir}/in.jsonl`, this.on, at)
+      if (next === at) break
+      sent.push(...lines)
+      at = next
+    }
     for (const line of sent) {
       const message = parse(line)
       if (message === undefined) continue
@@ -437,21 +451,51 @@ class Agent {
 
   /** Reads what the agent wrote since the last read; reads run one after another. */
   readMore(): Promise<void> {
-    this.#reading = this.#reading.then(
-      () => this.#readOut(),
-      () => this.#readOut(),
-    )
-    return this.#reading.catch((err: unknown) => {
-      this.#log.warn({ err, agent: this.id }, 'reading an agent failed')
-    })
+    // Signals come with every piece of output: one read waiting to start reads for all of them.
+    if (this.#queued !== undefined) return this.#queued
+    const read = () => {
+      this.#queued = undefined
+      return this.#readOut()
+    }
+    this.#reading = this.#reading.then(read, read)
+    const done = (async () => {
+      try {
+        await this.#reading
+        this.#readWent()
+      } catch (err) {
+        this.#log.warn({ err, agent: this.id }, 'reading an agent failed')
+        this.#readWent(err instanceof Error ? err.message : String(err))
+      }
+    })()
+    this.#queued = done
+    return done
+  }
+
+  // A read went through (or failed, saying why): a failed reader is said in `error`, not kept quiet, since an agent whose
+  // output is not read seems busy for ever; it is taken back once a read goes through again.
+  #readWent(failure?: string): void {
+    if (failure === undefined) {
+      if (!this.#readFailed) return
+      this.#readFailed = false
+      this.error = undefined
+    } else {
+      this.#readFailed = true
+      this.error = `reading what the agent writes failed: ${failure}`
+    }
+    this.#changed()
   }
 
   async #readOut(): Promise<void> {
     for (;;) {
-      const lines = await this.#host.read(`${this.dir}/out.jsonl`, this.on, this.#lines + 1)
-      if (lines.length === 0) return
+      const { lines, next, skipped } = await this.#host.read(`${this.dir}/out.jsonl`, this.on, this.#read)
+      if (next === this.#read) return
+      if (skipped !== undefined)
+        this.#log.warn(
+          { agent: this.id, at: this.#read, bytes: skipped },
+          'a line of the agent too long to read, passed over',
+        )
+      this.#read = next
       for (const line of lines) {
-        this.#lines += 1
         const message = parse(line)
         if (message !== undefined) this.#handle(message)
       }
@@ -612,7 +656,7 @@ class Agent {
     return this.mcp && this.#serving() !== undefined ? [MCP_SERVER] : []
   }
 
-  prompt(words: string, images: PromptImage[] = [], files: PromptFile[] = []): void {
+  async prompt(words: string, images: PromptImage[] = [], files: PromptFile[] = []): Promise<void> {
     if (this.sessionId === undefined)
       throw new AgentError(409, 'TERMINALS_AGENT_STARTING', 'the agent has no session yet')
     if (images.length > 0 && !this.images)
@@ -628,7 +672,7 @@ class Agent {
       blocks.push({ type: 'resource', resource: { uri: file.uri, mimeType: file.mimeType, ...contents } })
     }
     if (words !== '') blocks.push({ type: 'text', text: words })
-    if (this.busy) this.#steer(this.sessionId, blocks)
+    if (this.busy) await this.#steer(this.sessionId, blocks)
     else this.#send(this.sessionId, blocks)
   }
 
@@ -645,14 +689,24 @@ class Agent {
   // A prompt into the turn that is on, as Claude Code takes what is typed while it works: the agent reads it between
   // its steps. Its entry comes with the agent's answer that it took it (see #response), which is also where a restart
   // finds it. Had the turn just ended, the agent says so (promptRequired) and the prompt starts a turn of its own.
-  #steer(sessionId: string, blocks: Json[]): void {
-    this.request(STEERING, { sessionId, prompt: blocks, _meta: { steering: { idleBehavior: 'promptRequired' } } })
-      .then((result) => {
-        if (isJson(result) && result.outcome === 'promptRequired') this.#send(sessionId, blocks)
-      })
-      .catch((err: unknown) => {
-        this.#log.warn({ err, agent: this.id }, 'a prompt sent during a turn was not taken')
-      })
+  // The agent answers at once; no answer is the sender's to hear (the prompt is not taken), not only the log's.
+  async #steer(sessionId: string, blocks: Json[]): Promise<void> {
+    let result: unknown
+    try {
+      result = await this.request(
+        STEERING,
+        { sessionId, prompt: blocks, _meta: { steering: { idleBehavior: 'promptRequired' } } },
+        STEER_MS,
+      )
+    } catch (err) {
+      this.#log.warn({ err, agent: this.id }, 'a prompt sent during a turn was not taken')
+      throw new AgentError(
+        504,
+        'TERMINALS_AGENT_NOT_TAKEN',
+        `agent "${this.id}" did not take the prompt into its turn: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+    if (isJson(result) && result.outcome === 'promptRequired') this.#send(sessionId, blocks)
   }
 
   cancel(): void {
@@ -662,6 +716,8 @@ class Agent {
     this.pending.clear()
     this.notify('session/cancel', { sessionId: this.sessionId })
     this.#changed()
+    // The turn's end comes from out.jsonl like everything else: read it now, should a signal have been missed.
+    void this.readMore()
   }
 
   decide(request: string, option: string | undefined): void {
@@ -1302,7 +1358,7 @@ export class Agents {
     await this.#begin(agent, undefined, systemPrompt)
     if (params.mode !== undefined) await agent.setMode(params.mode)
     for (const [option, value] of Object.entries(params.options ?? {})) await agent.setOption(option, value)
-    if (params.prompt !== undefined) agent.prompt(params.prompt)
+    if (params.prompt !== undefined) await agent.prompt(params.prompt)
     return agent.view()
   }
 
@@ -1348,16 +1404,24 @@ export class Agents {
       terminal,
       state: 'starting',
     })
-    await agent.load()
+    try {
+      await agent.load()
+    } catch (err) {
+      // Not left starting, with an adapter nobody talks to: the new terminal goes, the agent stays finished.
+      agent.error = err instanceof Error ? err.message : String(err)
+      agent.state = 'finished'
+      await this.#host.kill(terminal).catch(() => undefined)
+      throw new AgentError(502, 'TERMINALS_AGENT_FAILED', `agent "${id}" could not be read: ${agent.error}`)
+    }
     await this.#begin(agent, session, agent.systemPrompt())
     return agent.view()
   }
 
-  prompt(id: string, words: string, images: PromptImage[] = [], files: PromptFile[] = []): AgentView {
+  async prompt(id: string, words: string, images: PromptImage[] = [], files: PromptFile[] = []): Promise<AgentView> {
     if (words === '' && images.length === 0 && files.length === 0)
       throw new AgentError(400, 'TERMINALS_AGENT_EMPTY', 'a prompt needs words, an image or a file')
     const agent = this.#live(id)
-    agent.prompt(words, images, files)
+    await agent.prompt(words, images, files)
     return agent.view()
   }
 

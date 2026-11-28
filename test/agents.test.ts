@@ -99,10 +99,11 @@ function localHost(root: string): AgentHost & { children: Map<string, Running> }
       return attachment
     },
     read: async (file, _on, from) => {
-      if (!fs.existsSync(file)) return []
-      const lines = fs.readFileSync(file, 'utf8').split('\n')
-      lines.pop()
-      return lines.slice(from - 1)
+      if (!fs.existsSync(file)) return { lines: [], next: from }
+      const bytes = fs.readFileSync(file).subarray(from)
+      const end = bytes.lastIndexOf(0x0a)
+      if (end < 0) return { lines: [], next: from }
+      return { lines: bytes.subarray(0, end).toString('utf8').split('\n'), next: from + end + 1 }
     },
     home: async () => root,
     terminals: async () => [...children.values()].map((r) => r.facts),
@@ -182,7 +183,7 @@ test('an agent opens a session, answers a prompt and ends its turn, with events 
     started.modes.map((m) => m.id),
     ['default', 'auto'],
   )
-  manager.prompt(started.id, 'hello')
+  await manager.prompt(started.id, 'hello')
   await until(async () => (await lastTurn(manager, started.id)) === 'end_turn', 'the turn ended')
   assert.deepEqual(await entriesOf(manager, started.id), [
     { kind: 'user', text: 'hello' },
@@ -201,8 +202,8 @@ test('a second prompt during a turn is refused by an agent that takes no steerin
   const manager = agents()
   const { id, steering } = await manager.start({ kind: 'plain', cwd: root })
   assert.equal(steering, false)
-  manager.prompt(id, 'slow')
-  assert.throws(() => manager.prompt(id, 'again'), { code: 'TERMINALS_AGENT_BUSY' })
+  await manager.prompt(id, 'slow')
+  await assert.rejects(manager.prompt(id, 'again'), { code: 'TERMINALS_AGENT_BUSY' })
   manager.cancel(id)
   await until(async () => (await lastTurn(manager, id)) === 'cancelled', 'the turn was cancelled')
 })
@@ -212,10 +213,10 @@ test('a prompt during a turn goes into that turn of an agent that takes steering
   const manager = agents()
   const { id, steering } = await manager.start({ kind: 'fake', cwd: root })
   assert.equal(steering, true)
-  manager.prompt(id, 'slow')
+  await manager.prompt(id, 'slow')
   await until(async () => (await entriesOf(manager, id)).length === 2, 'the turn brought its first words')
-  const during = manager.prompt(id, 'look at this instead')
-  assert.equal(during.busy, true)
+  // Answered once the agent has taken it into its turn.
+  await manager.prompt(id, 'look at this instead')
   await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
   const expected: Entry[] = [
     { kind: 'user', text: 'slow' },
@@ -230,7 +231,7 @@ test('a prompt during a turn goes into that turn of an agent that takes steering
   const again = agents()
   await again.recover()
   assert.deepEqual(await entriesOf(again, id), expected)
-  again.prompt(id, 'after')
+  await again.prompt(id, 'after')
   await until(async () => (await entriesOf(again, id)).length === 8, 'the next turn ended')
   assert.deepEqual((await entriesOf(again, id)).slice(5), [
     { kind: 'user', text: 'after' },
@@ -243,7 +244,7 @@ test('a permission waits for its answer, and a restart of the server keeps it as
   const { root, agents } = setup()
   const first = agents()
   const { id } = await first.start({ kind: 'fake', cwd: root, mode: 'auto' })
-  first.prompt(id, 'permission please')
+  await first.prompt(id, 'permission please')
   await until(async () => (await first.get(id)).agent.pending.length === 1, 'the permission was asked')
   first.close()
 
@@ -279,7 +280,7 @@ test('a request the client does not offer is refused, and the turn goes on', asy
   const { root, agents } = setup()
   const manager = agents()
   const { id } = await manager.start({ kind: 'fake', cwd: root })
-  manager.prompt(id, 'fs')
+  await manager.prompt(id, 'fs')
   await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
   assert.deepEqual((await entriesOf(manager, id)).at(1), { kind: 'agent', text: 'no fs' })
 })
@@ -288,15 +289,15 @@ test('an agent that died in its turn is resumed: history once, the lost turn mar
   const { root, agents } = setup()
   const manager = agents()
   const { id } = await manager.start({ kind: 'fake', cwd: root })
-  manager.prompt(id, 'one')
+  await manager.prompt(id, 'one')
   await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the first turn ended')
-  manager.prompt(id, 'die')
+  await manager.prompt(id, 'die')
   await until(async () => (await manager.get(id)).agent.state === 'finished', 'the agent ended')
-  assert.throws(() => manager.prompt(id, 'more'), { code: 'TERMINALS_AGENT_ENDED' })
+  await assert.rejects(manager.prompt(id, 'more'), { code: 'TERMINALS_AGENT_ENDED' })
 
   const resumed = await manager.resume(id)
   assert.equal(resumed.state, 'live')
-  manager.prompt(id, 'again')
+  await manager.prompt(id, 'again')
   await until(async () => (await entriesOf(manager, id)).length === 8, 'the third turn ended')
   const expected: Entry[] = [
     { kind: 'user', text: 'one' },
@@ -320,13 +321,13 @@ test('instructions join the system prompt, and stay with the agent when it is re
   const { root, agents } = setup()
   const manager = agents()
   const { id } = await manager.start({ kind: 'fake', cwd: root, instructions: 'Answer in a2ui blocks.' })
-  manager.prompt(id, 'instructions?')
+  await manager.prompt(id, 'instructions?')
   await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the first turn ended')
   assert.deepEqual((await entriesOf(manager, id)).at(1), { kind: 'agent', text: 'append: Answer in a2ui blocks.' })
   await manager.kill(id)
   await until(async () => (await manager.get(id)).agent.state === 'finished', 'the agent ended')
   await manager.resume(id)
-  manager.prompt(id, 'instructions again?')
+  await manager.prompt(id, 'instructions again?')
   await until(async () => (await entriesOf(manager, id)).length === 6, 'the second turn ended')
   assert.deepEqual((await entriesOf(manager, id)).at(4), { kind: 'agent', text: 'append: Answer in a2ui blocks.' })
 })
@@ -335,12 +336,12 @@ test('a search finds entries in every conversation, finished ones too, with the 
   const { root, agents } = setup()
   const manager = agents()
   const first = await manager.start({ kind: 'fake', cwd: root, name: 'first' })
-  manager.prompt(first.id, 'Миграция базы billing')
+  await manager.prompt(first.id, 'Миграция базы billing')
   await until(async () => (await lastTurn(manager, first.id)) === 'end_turn', 'the first turn ended')
   await manager.kill(first.id)
   await until(async () => (await manager.get(first.id)).agent.state === 'finished', 'first ended')
   const second = await manager.start({ kind: 'fake', cwd: root, name: 'second' })
-  manager.prompt(second.id, `${'x'.repeat(60)} the MIGRATION plan`)
+  await manager.prompt(second.id, `${'x'.repeat(60)} the MIGRATION plan`)
   await until(async () => (await lastTurn(manager, second.id)) === 'end_turn', 'the second turn ended')
 
   // A server started afresh still finds the finished agent's words in its files.
@@ -406,8 +407,8 @@ test('pictures go with a prompt to an agent that takes them; the entry keeps the
   const { id, images } = await manager.start({ kind: 'fake', cwd: root })
   assert.equal(images, true)
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg=='
-  assert.throws(() => manager.prompt(id, ''), { code: 'TERMINALS_AGENT_EMPTY' })
-  manager.prompt(id, 'what is this?', [{ mimeType: 'image/png', data: png }])
+  await assert.rejects(manager.prompt(id, ''), { code: 'TERMINALS_AGENT_EMPTY' })
+  await manager.prompt(id, 'what is this?', [{ mimeType: 'image/png', data: png }])
   await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
   const expected: Entry[] = [
     { kind: 'user', text: 'what is this?', images: [{ mimeType: 'image/png', bytes: 70 }] },
@@ -416,7 +417,7 @@ test('pictures go with a prompt to an agent that takes them; the entry keeps the
   ]
   assert.deepEqual(await entriesOf(manager, id), expected)
   // Only a picture, no words.
-  manager.prompt(id, '', [{ mimeType: 'image/jpeg', data: png }])
+  await manager.prompt(id, '', [{ mimeType: 'image/jpeg', data: png }])
   await until(async () => (await entriesOf(manager, id)).length === 6, 'the second turn ended')
   assert.deepEqual((await entriesOf(manager, id)).at(3), {
     kind: 'user',
@@ -444,7 +445,7 @@ test('files go with a prompt as embedded resources; the entry keeps their name, 
   const manager = agents()
   const { id, files } = await manager.start({ kind: 'fake', cwd: root })
   assert.equal(files, true)
-  manager.prompt(
+  await manager.prompt(
     id,
     'read these',
     [],
@@ -485,14 +486,12 @@ test('an agent that takes neither pictures nor files refuses them', async () => 
   const plain = await manager.start({ kind: 'plain', cwd: root })
   assert.equal(plain.images, false)
   assert.equal(plain.files, false)
-  assert.throws(() => manager.prompt(plain.id, 'x', [{ mimeType: 'image/png', data: 'AA==' }]), {
+  await assert.rejects(manager.prompt(plain.id, 'x', [{ mimeType: 'image/png', data: 'AA==' }]), {
     code: 'TERMINALS_AGENT_NO_IMAGES',
   })
-  assert.throws(
-    () => manager.prompt(plain.id, 'x', [], [{ uri: 'file:///a.txt', mimeType: 'text/plain', text: 'a' }]),
-    {
-      code: 'TERMINALS_AGENT_NO_FILES',
-    },
+  await assert.rejects(
+    manager.prompt(plain.id, 'x', [], [{ uri: 'file:///a.txt', mimeType: 'text/plain', text: 'a' }]),
+    { code: 'TERMINALS_AGENT_NO_FILES' },
   )
 })
 
@@ -504,7 +503,7 @@ test("a subagent: its calls and words carry its Agent call, apart from the agent
   const { root, agents } = setup()
   const manager = agents()
   const { id } = await manager.start({ kind: 'fake', cwd: root })
-  manager.prompt(id, 'subagent')
+  await manager.prompt(id, 'subagent')
   await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
   const expected = [
     { kind: 'user', text: 'subagent' },
@@ -539,7 +538,7 @@ test("a subagent: its calls and words carry its Agent call, apart from the agent
   assert.deepEqual(withoutInput(await entriesOf(again, id)), expected)
 
   // At work: listed; a cancelled turn leaves none.
-  again.prompt(id, 'subagent slow')
+  await again.prompt(id, 'subagent slow')
   await until(async () => (await again.get(id)).agent.subagents.length === 1, 'the subagent at work')
   assert.deepEqual((await again.get(id)).agent.subagents, [
     { id: 'tcA', type: 'Explore', title: 'look around', status: 'in_progress' },
@@ -553,7 +552,7 @@ test("a tool call's picture is kept out of its entry, which says its type and si
   const { root, agents } = setup()
   const manager = agents()
   const { id } = await manager.start({ kind: 'fake', cwd: root })
-  manager.prompt(id, 'screenshot')
+  await manager.prompt(id, 'screenshot')
   await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg=='
   const check = async (from: Agents) => {
@@ -593,7 +592,7 @@ test("MCP over ACP: a session opened while a module serves is told of Argus's se
   const calls: { agent: string; message: Record<string, unknown> }[] = []
   // Without a handler, or with an adapter that takes no servers over ACP, the session gets none.
   const before = await manager.start({ kind: 'tools', cwd: root })
-  manager.prompt(before.id, 'mcp please')
+  await manager.prompt(before.id, 'mcp please')
   await until(async () => (await lastTurn(manager, before.id)) === 'end_turn', 'the first turn ended')
   assert.equal(said((await entriesOf(manager, before.id)).at(1)), 'no mcp')
   assert.equal(before.mcp, true)
@@ -604,12 +603,12 @@ test("MCP over ACP: a session opened while a module serves is told of Argus's se
   })
   const plain = await manager.start({ kind: 'plain', cwd: root })
   assert.equal(plain.mcp, false)
-  manager.prompt(plain.id, 'mcp please')
+  await manager.prompt(plain.id, 'mcp please')
   await until(async () => (await lastTurn(manager, plain.id)) === 'end_turn', 'the plain turn ended')
   assert.equal(said((await entriesOf(manager, plain.id)).at(1)), 'no mcp')
 
   const { id, name } = await manager.start({ kind: 'tools', cwd: root, name: 'helper' })
-  manager.prompt(id, 'mcp please')
+  await manager.prompt(id, 'mcp please')
   await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the tools turn ended')
   assert.equal(
     said((await entriesOf(manager, id)).at(1)),
@@ -639,7 +638,7 @@ test("MCP over ACP: a session opened while a module serves is told of Argus's se
     throw new Error('broken')
   })
   const again = await manager.start({ kind: 'tools', cwd: root })
-  manager.prompt(again.id, 'mcp please')
+  await manager.prompt(again.id, 'mcp please')
   await until(async () => (await lastTurn(manager, again.id)) === 'end_turn', 'the failing turn ended')
   assert.equal(
     said((await entriesOf(manager, again.id)).at(1)),

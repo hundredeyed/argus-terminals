@@ -13,8 +13,24 @@ import type { Hc } from './hc.ts'
 import { answerOf } from './openrpc.ts'
 import { attachStream } from './streams.ts'
 
-// Lines asked of file.read at a time.
-const PAGE = 2000
+// Bytes of an agent's file read at a time, and at most (machine.exec keeps 8 MB of what a program writes): a line
+// longer than the first is read again whole with the second.
+const CHUNK = 4 * 1024 * 1024
+const MAX_CHUNK = 8 * 1024 * 1024
+// How long one read of an agent's file may take: a call herdr-core never answers would stop the agent's reader.
+const READ_MS = 60_000
+
+// An agent's file from a byte on, through machine.exec rather than file.read: file.read counts lines from the start
+// and refuses a file over 64 MB, at any offset (2026-11-28: an agent's out.jsonl passed it, its reader saw nothing
+// more, and its turn never ended). tail -c seeks. Exit 3: the file is not there yet.
+const READ_SCRIPT = 'test -e "$2" || exit 3; tail -c +"$1" "$2" | head -c "$3"'
+// The length of the line at a byte, its newline included; 0 while it is still being written.
+const LINE_SCRIPT = [
+  'n=$(tail -c +"$1" "$2" | head -n 1 | wc -c | tr -d " ")',
+  '[ "$n" -gt 0 ] || { echo 0; exit 0; }',
+  'last=$(tail -c +$(($1 + n - 1)) "$2" | head -c 1 | od -An -c | tr -d " ")',
+  '[ "$last" = "\\n" ] && echo "$n" || echo 0',
+].join('; ')
 
 const factsOf = (value: unknown): TerminalFacts | null => {
   if (!isObject(value) || typeof value.address !== 'string' || typeof value.state !== 'string') return null
@@ -42,20 +58,38 @@ export function hcHost(hc: Hc): AgentHost {
     // A wide viewer, so the adapter's terminal never wraps anything; the bytes are read from the files anyway.
     attach: (terminal) => attachStream(hc, { terminal, cols: 500, rows: 50 }),
     read: async (file, on, from) => {
-      let answer: unknown
-      try {
-        answer = await hc.call('file.read', { path: file, offset: from, limit: PAGE, ...(on !== undefined && { on }) })
-      } catch (err) {
-        // Not written yet, or nothing past the lines already read.
-        if (err instanceof HcError && (err.kind === 'not_found' || (err.kind === 'invalid_params' && from > 1)))
-          return []
-        throw err
+      const run = async (script: string, size: number): Promise<{ code: number; out: Buffer }> => {
+        const answer = await hc.call(
+          'machine.exec',
+          {
+            argv: ['/bin/sh', '-c', script, 'sh', String(from + 1), file, String(size)],
+            ...(on !== undefined && { on }),
+          },
+          READ_MS,
+        )
+        if (!isObject(answer) || typeof answer.stdout !== 'string')
+          throw new HcError('protocol', `machine.exec gave no output reading ${file}`)
+        const code = typeof answer.code === 'number' ? answer.code : -1
+        const out = Buffer.from(answer.stdout, 'base64')
+        if (code !== 0 && code !== 3) {
+          const err = typeof answer.stderr === 'string' ? Buffer.from(answer.stderr, 'base64').toString().trim() : ''
+          throw new HcError('io', `reading ${file} failed (${String(code)}): ${err}`)
+        }
+        return { code, out }
       }
-      if (!isObject(answer) || typeof answer.text !== 'string') return []
-      // The last piece is either empty (the text ended with a newline) or a line still being written.
-      const lines = answer.text.split('\n')
-      lines.pop()
-      return lines
+      for (const size of [CHUNK, MAX_CHUNK]) {
+        const { code, out } = await run(READ_SCRIPT, size)
+        if (code === 3) return { lines: [], next: from }
+        // Complete lines only: what follows the last newline is a line still being written.
+        const end = out.lastIndexOf(0x0a)
+        if (end >= 0) return { lines: out.subarray(0, end).toString('utf8').split('\n'), next: from + end + 1 }
+        if (out.length < size) return { lines: [], next: from }
+      }
+      // One line longer than machine.exec gives: passed over, so that the lines after it are read.
+      const { out } = await run(LINE_SCRIPT, 0)
+      const length = Number.parseInt(out.toString().trim(), 10)
+      if (!Number.isFinite(length) || length <= 0) return { lines: [], next: from }
+      return { lines: [], next: from + length, skipped: length }
     },
     home: async (on) => {
       const answer = await hc.call('machine.exec', { line: 'printf %s "$HOME"', ...(on !== undefined && { on }) })
@@ -369,7 +403,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     {
       schema: {
         description:
-          "Send a prompt: words, pictures (images, for an agent whose images is true), files (embedded resources, for an agent whose files is true), or any of them together; answers at once, while the turn runs. The answer comes over agent.events, or agent.get, and the turn's end as an entry {kind:\"turn\"}. The entry of the prompt keeps the pictures' and files' type and size, not their contents; agent.image gives a picture. While a turn is on, an agent whose steering is true takes the prompt into that turn (it reads it between its steps, and the prompt's entry comes once it has); the others refuse it (409).",
+          "Send a prompt: words, pictures (images, for an agent whose images is true), files (embedded resources, for an agent whose files is true), or any of them together; answers at once, while the turn runs. The answer comes over agent.events, or agent.get, and the turn's end as an entry {kind:\"turn\"}. The entry of the prompt keeps the pictures' and files' type and size, not their contents; agent.image gives a picture. While a turn is on, an agent whose steering is true takes the prompt into that turn (it reads it between its steps, and the prompt's entry comes once it has), and the answer waits till the agent says it took it: 504 TERMINALS_AGENT_NOT_TAKEN when it says nothing in 15 s; the others refuse it (409).",
         body: Type.Object(
           {
             agent: AgentId,
@@ -443,7 +477,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     async (request, reply) => {
       try {
         const { agent, text, images, files } = request.body
-        return { agent: agents.prompt(agent, text, images, files) }
+        return { agent: await agents.prompt(agent, text, images, files) }
       } catch (err) {
         return refuse(reply, err)
       }

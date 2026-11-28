@@ -11,7 +11,9 @@ import type { FastifyInstance } from 'fastify'
 
 import { buildServer } from '../../../src/server.ts'
 import { auth, makeModules, onlyModules, status, testConfig, TOKEN, within } from '../../../test/helpers.ts'
+import { hcHost } from '../agent-routes.ts'
 import { EXAMPLES } from '../examples.ts'
+import { Hc } from '../hc.ts'
 import { socketPath } from '../index.ts'
 import { methodsOf } from '../openrpc.ts'
 import { fakeHc } from './fake-hc.ts'
@@ -421,5 +423,30 @@ test('the socket is the one hc would use: the setting, else HC_SOCKET, else the 
       '/st/herdr-core/lab/lab.sock',
     )
     assert.equal(socketPath({ reconnectMs: 1000 }, {}), path.join(home, '.local/state/herdr-core/default/default.sock'))
+  }
+})
+
+test("an agent's file is read by bytes: complete lines, from where the last read ended, past any size", async () => {
+  const fake = await fakeHc(socketIn())
+  fakes.add(fake)
+  const hc = new Hc({ socket: fake.socket, reconnectMs: 100 })
+  await hc.connect()
+  try {
+    const host = hcHost(hc)
+    const file = path.join(fs.mkdtempSync(path.join(TMP, 'read-')), 'out.jsonl')
+    // Not written yet.
+    assert.deepEqual(await host.read(file, undefined, 0), { lines: [], next: 0 })
+    fs.writeFileSync(file, '{"a":1}\n{"б":"два"}\n{"half')
+    const first = await host.read(file, undefined, 0)
+    assert.deepEqual(first.lines, ['{"a":1}', '{"б":"два"}'])
+    assert.equal(first.next, Buffer.byteLength('{"a":1}\n{"б":"два"}\n'))
+    // The line still being written comes once it is whole.
+    assert.deepEqual(await host.read(file, undefined, first.next), { lines: [], next: first.next })
+    fs.appendFileSync(file, '":true}\n')
+    const second = await host.read(file, undefined, first.next)
+    assert.deepEqual(second.lines, ['{"half":true}'])
+    assert.equal(second.next, fs.statSync(file).size)
+  } finally {
+    hc.close()
   }
 })
