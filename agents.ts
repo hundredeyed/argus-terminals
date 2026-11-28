@@ -7,6 +7,7 @@
 // loses nothing: the agent kept running in herdr-core, and the files hold every message, answered or not.
 import { randomBytes } from 'node:crypto'
 
+import { OUT_FILTER } from './out-filter.ts'
 import type { Attachment } from './streams.ts'
 
 type Json = Record<string, unknown>
@@ -57,6 +58,10 @@ export interface AgentHost {
   get(terminal: string): Promise<TerminalFacts | null>
   kill(terminal: string): Promise<void>
   remove(terminal: string): Promise<void>
+  // A file's bytes (a picture the out.jsonl filter kept); rejects when it is not there.
+  picture(file: string, on: string | undefined): Promise<Buffer>
+  // Deletes an agent's folder (its files) on its machine; none there is no error.
+  forget(dir: string, on: string | undefined): Promise<void>
   // Sets labels on a terminal, the ones not given kept.
   label(terminal: string, labels: Record<string, string>): Promise<void>
 }
@@ -72,6 +77,9 @@ export class AgentError extends Error {
     this.code = code
   }
 }
+
+// An agent's folder, as start() makes it: nothing else is ever deleted by agent.rm.
+const AGENT_DIR = /\/\.local\/state\/argus-agents\/a[0-9a-f]{8}$/
 
 const notFound = (id: string) => new AgentError(404, 'TERMINALS_AGENT_NOT_FOUND', `no agent "${id}"`)
 
@@ -101,7 +109,8 @@ const SCRIPT = [
   'exec 3<&0',
   'tee -a "$d/in.jsonl" <&3 >"$d/in.fifo" &',
   't=$!',
-  '"$@" <"$d/in.fifo" 2>>"$d/err.log" | tee -a "$d/out.jsonl"',
+  // out.jsonl through the filter (pictures to files, what is never read left out); tee where there is no node.
+  `"$@" <"$d/in.fifo" 2>>"$d/err.log" | if command -v node >/dev/null 2>&1; then node -e '${OUT_FILTER}' "$d"; else tee -a "$d/out.jsonl"; fi`,
   'kill "$t" 2>/dev/null',
   'rm -f "$d/in.fifo"',
 ].join('\n')
@@ -125,6 +134,10 @@ export interface PromptImage {
   mimeType: string
   data: string
 }
+
+// A picture the module keeps for agent.image: its bytes (a prompt's, or one a tool call gave through tee), or the file
+// the out.jsonl filter put it in.
+type KeptPicture = { mimeType: string; bytes: number } & ({ data: string } | { file: string })
 
 /** A file sent with a prompt, as the entries keep it: its name, type and size, not its contents. */
 interface FileInfo {
@@ -302,7 +315,7 @@ class Agent {
   readonly #tools = new Map<string, number>()
   // The pictures of prompts and those tool calls gave, by the entry's index: kept out of the entries, which go out
   // with every event.
-  readonly #images = new Map<number, PromptImage[]>()
+  readonly #images = new Map<number, KeptPicture[]>()
   // The last entry of the agent ('') and of each subagent (by its Agent call): where their next words go.
   readonly #lastOf = new Map<string, number>()
   // The agent's requests that came while nothing was attached: refused once the attach is up.
@@ -763,7 +776,11 @@ class Agent {
   // A prompt's entry; its pictures are kept for agent.image under the entry's index, as a tool call's are, before
   // the entry goes out.
   #pushPrompt(prompt: Prompt): void {
-    if (prompt.pictures.length > 0) this.#images.set(this.entries.length, prompt.pictures)
+    if (prompt.pictures.length > 0)
+      this.#images.set(
+        this.entries.length,
+        prompt.pictures.map((picture) => ({ ...picture, bytes: base64Bytes(picture.data) })),
+      )
     this.#push(userEntry(prompt))
   }
 
@@ -911,26 +928,38 @@ class Agent {
   // What a tool call gave: its pictures are taken out (a screenshot is 100 KB of base64 that would ride along with
   // every event of the entry) and kept for agent.image; the entry says their type and size.
   #content(index: number, entry: Extract<Entry, { kind: 'tool' }>, content: unknown[]): void {
-    const images: PromptImage[] = []
+    const images: KeptPicture[] = []
     entry.content = content.map((item) => {
       const inner = isJson(item) && item.type === 'content' && isJson(item.content) ? item.content : undefined
-      const data = inner?.type === 'image' ? text(inner.data) : undefined
-      if (!isJson(item) || inner === undefined || data === undefined) return item
-      const mimeType = text(inner.mimeType) ?? 'image/png'
-      images.push({ mimeType, data })
-      return { ...item, content: { type: 'image', mimeType, bytes: base64Bytes(data) } }
+      const picture = inner?.type === 'image' ? this.#picture(inner) : undefined
+      if (!isJson(item) || picture === undefined) return item
+      images.push(picture)
+      return { ...item, content: { type: 'image', mimeType: picture.mimeType, bytes: picture.bytes } }
     })
     if (images.length > 0) {
       this.#images.set(index, images)
-      entry.images = images.map((image) => ({ mimeType: image.mimeType, bytes: base64Bytes(image.data) }))
+      entry.images = images.map((image) => ({ mimeType: image.mimeType, bytes: image.bytes }))
     } else {
       this.#images.delete(index)
       delete entry.images
     }
   }
 
-  /** A picture of a prompt or one a tool call gave: the n-th of the entry at index. */
-  image(index: number, n: number): PromptImage | undefined {
+  // An image block: its bytes, or the file the out.jsonl filter put them in (only one in this agent's pictures folder).
+  #picture(block: Json): KeptPicture | undefined {
+    const mimeType = text(block.mimeType) ?? 'image/png'
+    const data = text(block.data)
+    if (data !== undefined && data !== '') return { mimeType, data, bytes: base64Bytes(data) }
+    const uri = text(block.uri)
+    const file = uri?.startsWith('file://') === true ? uri.slice('file://'.length) : undefined
+    if (file === undefined || !file.startsWith(`${this.dir}/pictures/`) || file.includes('/../')) return undefined
+    const argus = metaOf(block).argus
+    const bytes = isJson(argus) && typeof argus.bytes === 'number' ? argus.bytes : 0
+    return { mimeType, file, bytes }
+  }
+
+  /** A picture of a prompt or one a tool call gave: the n-th of the entry at index, its bytes or its file. */
+  image(index: number, n: number): KeptPicture | undefined {
     return this.#images.get(index)?.[n]
   }
 
@@ -1327,7 +1356,15 @@ export class Agents {
         'TERMINALS_IMAGE_NOT_FOUND',
         `no picture ${String(n)} in entry ${String(index)} of agent "${id}"`,
       )
-    return image
+    if ('data' in image) return { mimeType: image.mimeType, data: image.data }
+    const bytes = await this.#host.picture(image.file, agent.on).catch(() => undefined)
+    if (bytes === undefined)
+      throw new AgentError(
+        404,
+        'TERMINALS_IMAGE_NOT_FOUND',
+        `picture ${String(n)} of entry ${String(index)} of agent "${id}" is gone from its file`,
+      )
+    return { mimeType: image.mimeType, data: bytes.toString('base64') }
   }
 
   async start(params: StartParams): Promise<AgentView> {
@@ -1470,6 +1507,9 @@ export class Agents {
       throw new AgentError(409, 'TERMINALS_AGENT_RUNNING', `agent "${id}" is running; kill it first`)
     agent.close()
     await this.#host.remove(agent.terminal).catch(() => undefined)
+    // Its files go too: the conversation is the journal's to keep (and the files grow to hundreds of MB).
+    if (AGENT_DIR.test(agent.dir)) await this.#host.forget(agent.dir, agent.on)
+    else this.#log.warn({ agent: id, dir: agent.dir }, 'an agent folder of an unknown shape kept')
     this.#agents.delete(id)
     this.#emit({ type: 'removed', agent: id })
   }

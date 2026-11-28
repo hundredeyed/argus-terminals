@@ -3,7 +3,7 @@
 // module promises: a conversation, permissions, a restart of the server that loses nothing (a new Agents over the
 // same files), a resumed agent, and the routes' refusals against the fake herdr-core.
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -15,6 +15,7 @@ import { buildServer } from '../../../src/server.ts'
 import { auth, onlyModules, testConfig, TOKEN, within } from '../../../test/helpers.ts'
 import { Agents } from '../agents.ts'
 import type { AgentEvent, AgentHost, Entry, TerminalFacts } from '../agents.ts'
+import { OUT_FILTER } from '../out-filter.ts'
 import type { Attachment } from '../streams.ts'
 import { fakeHc } from './fake-hc.ts'
 import type { FakeHc } from './fake-hc.ts'
@@ -114,6 +115,10 @@ function localHost(root: string): AgentHost & { children: Map<string, Running> }
     },
     remove: async (terminal) => {
       children.delete(terminal)
+    },
+    picture: async (file) => fs.readFileSync(file),
+    forget: async (dir) => {
+      fs.rmSync(dir, { recursive: true, force: true })
     },
     label: async (terminal, labels) => {
       const running = children.get(terminal)
@@ -576,6 +581,13 @@ test("a tool call's picture is kept out of its entry, which says its type and si
     await assert.rejects(from.image(id, 0, 0), { code: 'TERMINALS_IMAGE_NOT_FOUND' })
   }
   await check(manager)
+  // The picture is a file beside out.jsonl, not base64 in it.
+  const dir = path.join(root, '.local', 'state', 'argus-agents', id)
+  assert.ok(!fs.readFileSync(path.join(dir, 'out.jsonl'), 'utf8').includes(png))
+  assert.deepEqual(
+    fs.readdirSync(path.join(dir, 'pictures')).map((name) => path.extname(name)),
+    ['.png'],
+  )
   // The same from the files, as after a restart.
   const again = agents()
   await again.recover()
@@ -714,4 +726,74 @@ test('the routes: the kinds, and refusals in Fastify’s shape', async () => {
     await app.close()
     await fake.close()
   }
+})
+
+test('a finished agent removed is forgotten with its files', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'fake', cwd: root })
+  await manager.prompt(id, 'die')
+  await until(async () => (await manager.get(id)).agent.state === 'finished', 'the agent ended')
+  const dir = path.join(root, '.local', 'state', 'argus-agents', id)
+  assert.ok(fs.existsSync(path.join(dir, 'out.jsonl')))
+  await manager.remove(id)
+  assert.equal(fs.existsSync(dir), false)
+  assert.deepEqual(
+    manager.list().map((a) => a.id),
+    [],
+  )
+})
+
+// A session/update line as an agent writes it.
+const update = (u: Record<string, unknown>) =>
+  JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: u } })
+
+test('out.jsonl is written slimmer: pictures to files (one per picture), what is never read left out', async () => {
+  assert.ok(!OUT_FILTER.includes("'"), 'the filter goes between single quotes in the script')
+  fs.mkdirSync(TMP, { recursive: true })
+  const dir = fs.mkdtempSync(path.join(TMP, 'filter-'))
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg=='
+  const picture = { type: 'content', content: { type: 'image', mimeType: 'image/png', data: png } }
+  const lines = [
+    update({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 't1',
+      rawOutput: 'the output again',
+      content: [picture],
+      _meta: { claudeCode: { toolName: 'Read', toolResponse: { the: 'output, once more' } } },
+    }),
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 't2', content: [picture] }),
+    'not json',
+    JSON.stringify({ jsonrpc: '2.0', id: '1', result: { stopReason: 'end_turn' } }),
+  ]
+  const ran = spawnSync(process.execPath, ['-e', OUT_FILTER, dir], { input: `${lines.join('\n')}\n` })
+  assert.equal(ran.status, 0, ran.stderr.toString())
+  const written = fs.readFileSync(path.join(dir, 'out.jsonl'), 'utf8')
+  assert.equal(ran.stdout.toString(), written)
+  const [first, second, plain, answer] = written
+    .trimEnd()
+    .split('\n')
+    .map((line) => line)
+  const files = fs.readdirSync(path.join(dir, 'pictures'))
+  assert.equal(files.length, 1)
+  const kept = {
+    type: 'content',
+    content: {
+      type: 'image',
+      mimeType: 'image/png',
+      data: '',
+      uri: `file://${path.join(dir, 'pictures', files[0] ?? '')}`,
+      _meta: { argus: { bytes: 70 } },
+    },
+  }
+  assert.deepEqual(JSON.parse(first ?? '').params.update, {
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 't1',
+    content: [kept],
+    _meta: { claudeCode: { toolName: 'Read' } },
+  })
+  assert.deepEqual(JSON.parse(second ?? '').params.update.content, [kept])
+  assert.equal(plain, 'not json')
+  assert.equal(answer, lines[3])
+  assert.equal(fs.readFileSync(path.join(dir, 'pictures', files[0] ?? '')).toString('base64'), png)
 })

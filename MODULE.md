@@ -288,8 +288,8 @@ saying what goes after the name; a prompt starting with `/name` runs one. `agent
 agent's program; `agent.resume` starts it again in a new terminal, with the same files, removes the old terminal, and loads its
 session, so the conversation goes on (the turn that was cut short is marked `interrupted`); `agent.rename`
 (`{"agent":"a1b2c3d4","name":"billing migration"}`) gives an agent, live or finished, another name, kept as the
-`argus.name` label of its terminal so a restart finds it (herdr-core cannot rename a terminal); `agent.rm` forgets a finished one (its
-files stay on its machine). `agent.list` gives every agent and the kinds there are. `agent.search` (`{"query":"migration"}`) finds the
+`argus.name` label of its terminal so a restart finds it (herdr-core cannot rename a terminal); `agent.rm` forgets a finished one and deletes
+its files on its machine (the journal module keeps the conversation). `agent.list` gives every agent and the kinds there are. `agent.search` (`{"query":"migration"}`) finds the
 entries of every conversation, finished agents included, that hold the words, with the agent, the entry's index and the
 words around them.
 
@@ -652,8 +652,12 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
 
 No store. The ACP agents' conversations are files on each agent's machine, written by the agent's own terminal, not
 by the Argus server: `~/.local/state/argus-agents/<id>/in.jsonl`, `out.jsonl`, `err.log` (and a FIFO, `in.fifo`, while
-it runs). They grow with the conversation and are never removed by the module, `agent.rm` included; delete the folder
-to forget a conversation for good. The module itself keeps nothing else. It reads `herdr-core.openrpc.json`
+it runs). `out.jsonl` is written through a filter (`out-filter.ts`, run by node beside the agent; `tee` where there is
+none): each picture an agent's update holds goes to a file of its own in `pictures/` (named by its SHA-256, so a
+picture shown again is one file) and the line keeps only its type, size and file; a tool's `rawOutput` and Claude's
+`_meta.claudeCode.toolResponse`, which repeat the tool's output and are never read, are left out. They grow with the
+conversation; `agent.rm` deletes the folder of the agent it forgets (only a folder of that
+shape, `argus-agents/a` and eight hex digits). The module itself keeps nothing else. It reads `herdr-core.openrpc.json`
 (herdr-core 0.1.21's API, shipped beside its code) when herdr-core is not there at start. The terminals, their
 screens and history, docs and machines are herdr-core's, kept by that daemon; they outlive a restart of the Argus
 server and are gone only when herdr-core ends them.

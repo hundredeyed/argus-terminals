@@ -117,6 +117,20 @@ export function hcHost(hc: Hc): AgentHost {
     remove: async (terminal) => {
       await hc.call('terminal.rm', { terminal })
     },
+    picture: async (file, on) => {
+      const answer = await hc.call(
+        'machine.exec',
+        { argv: ['cat', '--', file], ...(on !== undefined && { on }) },
+        READ_MS,
+      )
+      if (!isObject(answer) || answer.code !== 0 || typeof answer.stdout !== 'string' || answer.truncated === true)
+        throw new HcError('io', `${file} could not be read`)
+      return Buffer.from(answer.stdout, 'base64')
+    },
+    forget: async (dir, on) => {
+      const answer = await hc.call('machine.exec', { argv: ['rm', '-rf', '--', dir], ...(on !== undefined && { on }) })
+      if (isObject(answer) && answer.code !== 0) throw new HcError('io', `${dir} could not be deleted`)
+    },
     label: async (terminal, labels) => {
       await hc.call('terminal.label', { terminal, labels })
     },
@@ -677,7 +691,8 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     '/agent.rm',
     {
       schema: {
-        description: 'Forget a finished agent: its terminal is removed. Its files stay on its machine.',
+        description:
+          'Forget a finished agent: its terminal is removed, and its files (~/.local/state/argus-agents/<id>) deleted on its machine. The conversation stays in the journal, when that module runs.',
         body: Type.Object({ agent: AgentId }, { additionalProperties: false, examples: [{ agent: 'a1b2c3d4' }] }),
         response: { 200: Type.Object({ removed: Type.String() }), ...errors },
       },
