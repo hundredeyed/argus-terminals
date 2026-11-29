@@ -325,16 +325,23 @@ test('an agent that died in its turn is resumed: history once, the lost turn mar
 test('instructions join the system prompt, and stay with the agent when it is resumed', async () => {
   const { root, agents } = setup()
   const manager = agents()
-  const { id } = await manager.start({ kind: 'fake', cwd: root, instructions: 'Answer in a2ui blocks.' })
+  manager.serveMcp(Object.assign(async () => ({}), { instructions: async () => ' Ask the operator.' }))
+  const { id } = await manager.start({ kind: 'tools', cwd: root, instructions: 'Answer in a2ui blocks.' })
   await manager.prompt(id, 'instructions?')
   await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the first turn ended')
-  assert.deepEqual((await entriesOf(manager, id)).at(1), { kind: 'agent', text: 'append: Answer in a2ui blocks.' })
+  assert.deepEqual((await entriesOf(manager, id)).at(1), {
+    kind: 'agent',
+    text: 'append: Answer in a2ui blocks. Ask the operator.',
+  })
   await manager.kill(id)
   await until(async () => (await manager.get(id)).agent.state === 'finished', 'the agent ended')
   await manager.resume(id)
   await manager.prompt(id, 'instructions again?')
   await until(async () => (await entriesOf(manager, id)).length === 6, 'the second turn ended')
-  assert.deepEqual((await entriesOf(manager, id)).at(4), { kind: 'agent', text: 'append: Answer in a2ui blocks.' })
+  assert.deepEqual((await entriesOf(manager, id)).at(4), {
+    kind: 'agent',
+    text: 'append: Answer in a2ui blocks. Ask the operator.',
+  })
 })
 
 test('a search finds entries in every conversation, finished ones too, with the words around them', async () => {

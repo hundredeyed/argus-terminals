@@ -271,7 +271,10 @@ export interface McpCall {
 }
 
 /** Serves one MCP request: resolves to the outcome the agent gets, `{ result }` or `{ error: { code, message } }`. */
-export type McpHandler = (call: McpCall) => Promise<Json>
+export interface McpHandler {
+  (call: McpCall): Promise<Json>
+  instructions?: (agent: AgentView) => Promise<string | undefined>
+}
 
 // The MCP server the agents are told of (MCP-over-ACP, `"type": "acp"`); its id is ours, one per connection.
 const MCP_SERVER = { type: 'acp', name: 'argus', serverId: 'argus' }
@@ -645,6 +648,14 @@ class Agent {
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo: { name: 'argus', title: 'Argus', version: '0.2.0' },
     })
+    // session/load reuses the prompt saved in the conversation. Add the gateway's instructions only once.
+    if (resume === undefined && this.mcp) {
+      const extra = await this.#serving()?.instructions?.(this.view())
+      if (extra) {
+        const content: unknown[] = Array.isArray(systemPrompt?.content) ? systemPrompt.content : []
+        systemPrompt = { ...systemPrompt, mode: 'append', content: [...content, { type: 'text', text: extra }] }
+      }
+    }
     if (resume === undefined) {
       await this.request('session/new', {
         cwd: this.cwd,

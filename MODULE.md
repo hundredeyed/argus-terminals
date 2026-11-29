@@ -576,7 +576,7 @@ agents: {
   subscribe(listener: (event: AgentEvent) => void): () => void
   image(id: string, index: number, n?: number): Promise<{ mimeType: string; data: string }>
   found(): Promise<void>
-  serveMcp(handler: (call: { agent: AgentView; message: Record<string, unknown> }) => Promise<Record<string, unknown>>): () => void
+  serveMcp(handler: ((call: { agent: AgentView; message: Record<string, unknown> }) => Promise<Record<string, unknown>>) & { instructions?: (agent: AgentView) => Promise<string | undefined> }): () => void
 }
 ```
 

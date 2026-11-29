@@ -169,7 +169,11 @@ export async function fakeHc(socket: string): Promise<FakeHc> {
         if (typeof params.on === 'string') throw new RpcError('machine_unknown', `no machine "${params.on}"`)
         const argv = Array.isArray(params.argv) ? params.argv.map(String) : ['sh', '-c', String(params.line)]
         const [program = 'true', ...args] = argv
-        const ran = spawnSync(program, args, { cwd: typeof params.cwd === 'string' ? params.cwd : undefined })
+        // herdr-core keeps 8 MB of what a program writes; Node's own limit of 1 MB would fail a read of that size.
+        const ran = spawnSync(program, args, {
+          cwd: typeof params.cwd === 'string' ? params.cwd : undefined,
+          maxBuffer: 64 * 1024 * 1024,
+        })
         return {
           result: {
             code: ran.status,
