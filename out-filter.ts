@@ -11,6 +11,13 @@
 // It runs as `node -e` on the agent's machine (node is there: the adapters are run by npx), so it is plain JavaScript
 // with Node's own modules only, and holds no single quote (the script puts it between single quotes). A line it cannot
 // read or change is written as it came; the file is written before the terminal, so the signal never comes first.
+//
+// Each line that is a JSON object is said when it was written: one more member, STAMP, the time (ISO 8601, UTC), put at
+// its end without reading it. That is where an entry's `at` comes from after a restart of the server.
+
+/** The member of a line of out.jsonl that says when the agent wrote it. */
+export const STAMP = '_at'
+
 export const OUT_FILTER = String.raw`
 const fs = require("node:fs")
 const path = require("node:path")
@@ -62,6 +69,8 @@ function pass(line) {
   } catch {
     written = line
   }
+  if (written.length > 2 && written.startsWith("{") && written.endsWith("}"))
+    written = written.slice(0, -1) + ",\"${STAMP}\":\"" + new Date().toISOString() + "\"}"
   const bytes = Buffer.from(written + "\n")
   fs.writeSync(out, bytes)
   for (let at = 0; at < bytes.length; ) {

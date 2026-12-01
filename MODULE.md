@@ -62,7 +62,11 @@ once per call and parse its output, or implement the socket protocol, the framin
   The conversation is a list of **entries**: `{kind:"user"|"agent"|"thought", text}`, `{kind:"tool", id, title, tool,
   status, content, locations, input}` (status `pending`, `in_progress`, `completed`, `failed`; content as ACP gives it:
   text, diffs, terminals) and `{kind:"turn", stopReason}`; a turn cut short by the agent's end is marked
-  `interrupted` once the agent is resumed. A **permission** is a question the agent asks before a tool runs, with options (kinds `allow_once`,
+  `interrupted` once the agent is resumed. Every entry also says when it began, `at` (ISO 8601, UTC, with
+  milliseconds: `2026-11-30T17:42:20.123Z`): a prompt when it was sent, the others when the agent wrote their first
+  line; it does not move while the entry grows or its status changes, and it outlives a restart of the server. An
+  entry written before version 0.2.9 has none (a prompt sent before it, and what an agent started before it wrote and
+  the server reads again after a restart). A **permission** is a question the agent asks before a tool runs, with options (kinds `allow_once`,
   `allow_always`, `reject_once`, `reject_always`); it waits in `pending` until `agent.permission` answers it. A
   **mode** (one of the agent's `modes`) sets how much it may do without asking.
 
@@ -655,7 +659,9 @@ by the Argus server: `~/.local/state/argus-agents/<id>/in.jsonl`, `out.jsonl`, `
 it runs). `out.jsonl` is written through a filter (`out-filter.ts`, run by node beside the agent; `tee` where there is
 none): each picture an agent's update holds goes to a file of its own in `pictures/` (named by its SHA-256, so a
 picture shown again is one file) and the line keeps only its type, size and file; a tool's `rawOutput` and Claude's
-`_meta.claudeCode.toolResponse`, which repeat the tool's output and are never read, are left out. They grow with the
+`_meta.claudeCode.toolResponse`, which repeat the tool's output and are never read, are left out; each line that is a JSON object gets one more member, `_at`, when it was written (where `tee` writes the
+file there is none, and the entries have their time only until the server restarts). A prompt carries when it was
+sent in its `_meta.argus.at`, in `in.jsonl`. They grow with the
 conversation; `agent.rm` deletes the folder of the agent it forgets (only a folder of that
 shape, `argus-agents/a` and eight hex digits). The module itself keeps nothing else. It reads `herdr-core.openrpc.json`
 (herdr-core 0.1.21's API, shipped beside its code) when herdr-core is not there at start. The terminals, their

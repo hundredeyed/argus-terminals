@@ -170,7 +170,14 @@ async function until(check: () => boolean | Promise<boolean>, what: string): Pro
   )
 }
 
-const entriesOf = async (agents: Agents, id: string): Promise<Entry[]> => (await agents.get(id)).entries
+// The entries without their times, which the tests of the conversation itself do not look at.
+const entriesOf = async (agents: Agents, id: string): Promise<Entry[]> =>
+  (await agents.get(id)).entries.map((entry) => {
+    const plain = { ...entry }
+    delete plain.at
+    return plain
+  })
+const toolOf = (entries: Entry[]) => entries.find((entry) => entry.kind === 'tool')
 const lastTurn = async (agents: Agents, id: string): Promise<string | undefined> => {
   const last = (await entriesOf(agents, id)).at(-1)
   return last?.kind === 'turn' ? last.stopReason : undefined
@@ -446,9 +453,9 @@ test('pictures go with a prompt to an agent that takes them; the entry keeps the
   // Rebuilt from the files, as after a server restart: the same entries and pictures, and it still takes pictures.
   const again = agents()
   await again.recover()
-  const { agent, entries } = await again.get(id)
+  const { agent } = await again.get(id)
   assert.equal(agent.images, true)
-  assert.deepEqual(entries.slice(0, 3), expected)
+  assert.deepEqual((await entriesOf(again, id)).slice(0, 3), expected)
   assert.deepEqual(await again.image(id, 3, 0), { mimeType: 'image/jpeg', data: png })
 })
 
@@ -489,7 +496,7 @@ test('files go with a prompt as embedded resources; the entry keeps their name, 
   assert.deepEqual(await entriesOf(manager, id), expected)
   const again = agents()
   await again.recover()
-  assert.deepEqual((await again.get(id)).entries, expected)
+  assert.deepEqual(await entriesOf(again, id), expected)
 })
 
 test('an agent that takes neither pictures nor files refuses them', async () => {
@@ -755,6 +762,38 @@ test('a finished agent removed is forgotten with its files', async () => {
 const update = (u: Record<string, unknown>) =>
   JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: u } })
 
+const ISO = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/
+
+test('every entry says when it began: in order, the same after it changes, and after a restart of the server', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'fake', cwd: root })
+  const before = new Date().toISOString()
+  await manager.prompt(id, 'permission please')
+  // The call waits to be allowed: its time is taken now, and compared once it is done.
+  await until(async () => (await manager.get(id)).agent.pending.length === 1, 'the permission was asked')
+  const early = toolOf((await manager.get(id)).entries)?.at
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  manager.decide(id, '#901', 'allow')
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
+  const { entries } = await manager.get(id)
+  const times = entries.map((entry) => entry.at ?? '')
+  for (const at of times) assert.match(at, ISO)
+  assert.deepEqual(times, times.toSorted())
+  assert.ok((times[0] ?? '') >= before)
+  const call = toolOf(entries)
+  assert.equal(call?.kind === 'tool' ? call.status : undefined, 'completed')
+  assert.equal(call?.at, early)
+
+  // A server started later reads the same times from the files.
+  const later = agents()
+  await later.recover()
+  assert.deepEqual(
+    (await later.get(id)).entries.map((entry) => entry.at),
+    times,
+  )
+})
+
 test('out.jsonl is written slimmer: pictures to files (one per picture), what is never read left out', async () => {
   assert.ok(!OUT_FILTER.includes("'"), 'the filter goes between single quotes in the script')
   fs.mkdirSync(TMP, { recursive: true })
@@ -801,6 +840,10 @@ test('out.jsonl is written slimmer: pictures to files (one per picture), what is
   })
   assert.deepEqual(JSON.parse(second ?? '').params.update.content, [kept])
   assert.equal(plain, 'not json')
-  assert.equal(answer, lines[3])
+  // A line that is an object says when it was written, and is otherwise as it came.
+  const { _at: stamp, ...came } = JSON.parse(answer ?? '')
+  assert.match(stamp, ISO)
+  assert.deepEqual(came, JSON.parse(lines[3] ?? ''))
+  assert.match(JSON.parse(first ?? '')._at, ISO)
   assert.equal(fs.readFileSync(path.join(dir, 'pictures', files[0] ?? '')).toString('base64'), png)
 })

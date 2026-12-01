@@ -266,8 +266,16 @@ const PROMPT_BODY = 32 << 20
 
 // One entry: {kind:"user", text, images?: [{mimeType, bytes}], files?: [{name, mimeType, bytes}]}, {kind:"agent"|"thought", text,
 // parent?}, {kind:"tool", id, title, name, parent, subagent, tool, status, content, locations, input}
-// or {kind:"turn", stopReason}.
-const Entry = Type.Object({ kind: Type.String() }, { additionalProperties: true })
+// or {kind:"turn", stopReason}; each with at, when it began, where that is known.
+const Entry = Type.Object(
+  {
+    kind: Type.String(),
+    at: Type.Optional(
+      Type.String({ description: 'When the entry began (ISO 8601, UTC); none for one written before 0.2.9.' }),
+    ),
+  },
+  { additionalProperties: true },
+)
 
 const Agent = Type.Object({ agent: AgentView })
 

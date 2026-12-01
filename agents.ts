@@ -7,7 +7,7 @@
 // loses nothing: the agent kept running in herdr-core, and the files hold every message, answered or not.
 import { randomBytes } from 'node:crypto'
 
-import { OUT_FILTER } from './out-filter.ts'
+import { OUT_FILTER, STAMP } from './out-filter.ts'
 import type { Attachment } from './streams.ts'
 
 type Json = Record<string, unknown>
@@ -160,10 +160,13 @@ interface Prompt {
   images: ImageInfo[]
   files: FileInfo[]
   pictures: PromptImage[]
+  // When it was sent, as it says itself (_meta.argus.at); none for one sent before that was kept.
+  at?: string
 }
 
-/** One line of the conversation, as a client shows it. */
-export type Entry =
+/** One line of the conversation, as a client shows it. `at` is when it began (ISO 8601, UTC); none where that is
+ * not known (written before the module kept times). It does not move while the entry grows or changes. */
+export type Entry = { at?: string } & (
   | { kind: 'user'; text: string; images?: ImageInfo[]; files?: FileInfo[] }
   // parent: the Agent (Task) call of the subagent that wrote it; none for the agent itself.
   | { kind: 'agent'; text: string; parent?: string }
@@ -186,6 +189,7 @@ export type Entry =
       input?: unknown
     }
   | { kind: 'turn'; stopReason: string }
+)
 
 /** An agent as the routes and the events describe it. */
 export interface AgentView {
@@ -326,6 +330,8 @@ class Agent {
   #run = randomBytes(4).toString('hex')
   #seq = 0
   #read = 0 // bytes of out.jsonl handled
+  // When the line being handled was written: the filter's stamp, or now for a line read as it comes without one.
+  #at: string | undefined
   #loaded = false
   #reading: Promise<void> = Promise.resolve()
   // A read asked for and not started yet: whoever else asks waits for that one.
@@ -513,7 +519,13 @@ class Agent {
       this.#read = next
       for (const line of lines) {
         const message = parse(line)
-        if (message !== undefined) this.#handle(message)
+        if (message === undefined) continue
+        this.#at = text(message[STAMP]) ?? (this.#replaying ? undefined : new Date().toISOString())
+        try {
+          this.#handle(message)
+        } finally {
+          this.#at = undefined
+        }
       }
     }
   }
@@ -703,10 +715,12 @@ class Agent {
   // A prompt of its own turn.
   #send(sessionId: string, blocks: Json[]): void {
     this.busy = true
-    this.#prompts.push(promptOf({ prompt: blocks }))
+    // When it was sent goes with it (ACP's _meta), so in.jsonl says it after a restart.
+    const params = { sessionId, prompt: blocks, _meta: { argus: { at: new Date().toISOString() } } }
+    this.#prompts.push(promptOf(params))
     this.#place()
     // The answer (its stopReason) ends the turn in #handle; nobody waits on it here.
-    this.request('session/prompt', { sessionId, prompt: blocks }, 2 ** 31 - 1).catch(() => undefined)
+    this.request('session/prompt', params, 2 ** 31 - 1).catch(() => undefined)
     this.#changed()
   }
 
@@ -719,7 +733,11 @@ class Agent {
     try {
       result = await this.request(
         STEERING,
-        { sessionId, prompt: blocks, _meta: { steering: { idleBehavior: 'promptRequired' } } },
+        {
+          sessionId,
+          prompt: blocks,
+          _meta: { steering: { idleBehavior: 'promptRequired' }, argus: { at: new Date().toISOString() } },
+        },
         STEER_MS,
       )
     } catch (err) {
@@ -792,10 +810,12 @@ class Agent {
         this.entries.length,
         prompt.pictures.map((picture) => ({ ...picture, bytes: base64Bytes(picture.data) })),
       )
-    this.#push(userEntry(prompt))
+    this.#push(userEntry(prompt), prompt.at)
   }
 
-  #push(entry: Entry): number {
+  // A new entry, said when the line that brought it was written (a prompt: when it was sent).
+  #push(entry: Entry, at = this.#at): number {
+    if (at !== undefined) entry.at = at
     this.entries.push(entry)
     const index = this.entries.length - 1
     this.#lastOf.set(('parent' in entry ? entry.parent : undefined) ?? '', index)
@@ -1137,6 +1157,8 @@ function chunkText(content: unknown): string {
 // the pictures' bytes too.
 function promptOf(params: unknown): Prompt {
   const blocks = isJson(params) && Array.isArray(params.prompt) ? params.prompt.filter(isJson) : []
+  const argus = metaOf(params).argus
+  const sent = isJson(argus) ? text(argus.at) : undefined
   return {
     text: blocks
       .filter((block) => block.type !== 'image' && block.type !== 'resource')
@@ -1153,6 +1175,7 @@ function promptOf(params: unknown): Prompt {
     pictures: blocks.flatMap((block) =>
       block.type === 'image' ? [{ mimeType: text(block.mimeType) ?? 'image', data: text(block.data) ?? '' }] : [],
     ),
+    ...(sent !== undefined && { at: sent }),
   }
 }
 
