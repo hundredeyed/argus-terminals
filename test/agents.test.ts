@@ -758,6 +758,44 @@ test('a finished agent removed is forgotten with its files', async () => {
   )
 })
 
+test('whoever asks for an agent while its files are read waits for all of them', async () => {
+  const { root, agents } = setup()
+  const first = agents()
+  const { id } = await first.start({ kind: 'fake', cwd: root })
+  await first.prompt(id, 'die')
+  await until(async () => (await first.get(id)).agent.state === 'finished', 'the agent ended')
+  const whole = (await first.get(id)).entries.length
+  assert.ok(whole > 0)
+  first.close()
+
+  // The server comes back: two clients ask at once, and the second is not answered with what was read so far.
+  const second = agents()
+  await second.recover()
+  const [one, two] = await Promise.all([second.get(id), second.get(id)])
+  assert.equal(one.entries.length, whole)
+  assert.equal(two.entries.length, whole)
+})
+
+test('after a restart every agent is listed before the first of them is read', async () => {
+  const { root, agents } = setup()
+  const first = agents()
+  const a = await first.start({ kind: 'fake', cwd: root })
+  const b = await first.start({ kind: 'fake', cwd: root })
+  first.close()
+
+  const second = agents()
+  const recovering = second.recover()
+  await until(async () => second.list().length > 0, 'the agents were found')
+  assert.deepEqual(
+    second
+      .list()
+      .map((agent) => agent.id)
+      .toSorted(),
+    [a.id, b.id].toSorted(),
+  )
+  await recovering
+})
+
 // A session/update line as an agent writes it.
 const update = (u: Record<string, unknown>) =>
   JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: u } })

@@ -332,7 +332,8 @@ class Agent {
   #read = 0 // bytes of out.jsonl handled
   // When the line being handled was written: the filter's stamp, or now for a line read as it comes without one.
   #at: string | undefined
-  #loaded = false
+  // The one reading of both files from the start; whoever asks while it runs waits for it.
+  #loading: Promise<void> | undefined
   #reading: Promise<void> = Promise.resolve()
   // A read asked for and not started yet: whoever else asks waits for that one.
   #queued: Promise<void> | undefined
@@ -344,7 +345,7 @@ class Agent {
 
   /** A new agent: its files are empty, there is nothing to load. */
   fresh(): this {
-    this.#loaded = true
+    this.#loading = Promise.resolve()
     return this
   }
   // While the agent replays a loaded session (session/load), its updates are history already shown: skipped.
@@ -438,9 +439,17 @@ class Agent {
   // MARK: Files
 
   /** Reads both files from the start: what was sent, then everything the agent wrote, once. */
-  async load(): Promise<void> {
-    if (this.#loaded) return
-    this.#loaded = true
+  load(): Promise<void> {
+    if (this.#loading !== undefined) return this.#loading
+    // Whoever asks meanwhile waits for the same reading: answered at once, they saw a conversation cut where the
+    // reading stood (a client opened just after a restart of the server kept that cut, 2026-12-01). A reading that
+    // failed is not made again, as before: its files were read in part.
+    const first = this.#load()
+    this.#loading = first.catch(() => undefined)
+    return first
+  }
+
+  async #load(): Promise<void> {
     const sent: string[] = []
     for (let at = 0; ;) {
       const { lines, next } = await this.#host.read(`${this.dir}/in.jsonl`, this.on, at)
@@ -1303,6 +1312,9 @@ export class Agents {
   /** Finds the agents herdr-core keeps (by their labels) and reattaches to the live ones. */
   async recover(): Promise<void> {
     const terminals = await this.#host.terminals()
+    // Every agent is known before any is read: reading one's files takes seconds, and a client that asked for the
+    // list meanwhile saw only the agents read so far (2026-12-01).
+    const live: Agent[] = []
     for (const facts of terminals) {
       const labels = facts.labels ?? {}
       const id = labels[LABEL_ID]
@@ -1322,12 +1334,16 @@ export class Agents {
         terminal: facts.address,
         state: facts.state === 'live' ? 'live' : 'finished',
       })
-      if (agent.state !== 'live') continue
+      if (agent.state === 'live') live.push(agent)
+    }
+    for (const agent of live) {
       try {
         await agent.load()
         await agent.connect()
+        // What the files said of it (a turn still on, a permission asked) is news to whoever listed it before.
+        this.#emit({ type: 'agent', agent: agent.view() })
       } catch (err) {
-        this.#log.warn({ err, agent: id }, 'an agent could not be reattached')
+        this.#log.warn({ err, agent: agent.id }, 'an agent could not be reattached')
       }
     }
   }
