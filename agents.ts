@@ -33,6 +33,8 @@ export interface Adapter {
   cwd?: string
   // The mode its agents are put in once the session is open, when agent.start names none.
   mode?: string
+  // The hvm.yaml, on the agent's machine, a workspace of its own is made from for an agent started fresh.
+  spec?: string
 }
 
 /** Where and how a kind's agents run, as agent.list tells a client: what its form starts from. */
@@ -40,6 +42,8 @@ export interface Place {
   workspace?: string
   cwd?: string
   mode?: string
+  // The hvm.yaml a new workspace is made from for an agent started fresh.
+  spec?: string
 }
 
 /** A terminal as herdr-core describes it, the facts this module reads. */
@@ -75,6 +79,8 @@ export interface AgentHost {
   picture(file: string, on: string | undefined): Promise<Buffer>
   // Deletes an agent's folder (its files) on its machine; none there is no error.
   forget(dir: string, on: string | undefined): Promise<void>
+  // Runs a program on a machine to its end, at most ten minutes: its exit code and what it wrote, both streams.
+  exec(argv: string[], on: string | undefined): Promise<{ code: number; output: string }>
   // Sets labels on a terminal, the ones not given kept.
   label(terminal: string, labels: Record<string, string>): Promise<void>
 }
@@ -1317,6 +1323,8 @@ export interface StartParams {
   on?: string
   // An hvm workspace to run the agent in, on that machine; cwd is then a folder of the workspace.
   workspace?: string
+  // A workspace of its own instead: made from the kind's spec by hvm apply, and the agent started in it.
+  fresh?: boolean
   name?: string
   mode?: string
   prompt?: string
@@ -1348,11 +1356,12 @@ export class Agents {
   places(): Record<string, Place> {
     const places: Record<string, Place> = {}
     for (const [kind, adapter] of Object.entries(this.#adapters)) {
-      if (adapter.workspace === undefined && adapter.cwd === undefined && adapter.mode === undefined) continue
+      if (Object.keys(adapter).every((key) => key === 'argv' || key === 'env')) continue
       places[kind] = {
         ...(adapter.workspace !== undefined && { workspace: adapter.workspace }),
         ...(adapter.cwd !== undefined && { cwd: adapter.cwd }),
         ...(adapter.mode !== undefined && { mode: adapter.mode }),
+        ...(adapter.spec !== undefined && { spec: adapter.spec }),
       }
     }
     return places
@@ -1512,7 +1521,8 @@ export class Agents {
     const home = await this.#host.home(params.on)
     const dir = `${home}/.local/state/argus-agents/${id}`
     const name = params.name ?? `${params.kind}-${id.slice(1, 5)}`
-    const workspace = params.workspace ?? adapter.workspace
+    const workspace =
+      params.fresh === true ? await this.#made(params, adapter.spec, id) : (params.workspace ?? adapter.workspace)
     const run = launch(adapter, workspace, params.cwd, home)
     const terminal = await this.#host.run({
       argv: ['/bin/sh', '-c', SCRIPT, 'argus-agent', dir, ...run.argv],
@@ -1557,6 +1567,41 @@ export class Agents {
       await this.#host.kill(agent.terminal).catch(() => undefined)
       throw new AgentError(502, 'TERMINALS_AGENT_FAILED', agent.error)
     }
+  }
+
+  // A workspace of the agent's own, made on the agent's machine by hvm apply from the kind's spec under a new name:
+  // built (the image is built once, the same files are the same build), created, started, its hooks run. The
+  // secrets come from hvm.secrets.yaml beside the spec, resolved on that machine. One that fails is left there, to
+  // be looked at: the error names it.
+  async #made(params: StartParams, spec: string | undefined, id: string): Promise<string> {
+    if (params.workspace !== undefined)
+      throw new AgentError(
+        400,
+        'TERMINALS_AGENT_PLACE',
+        'fresh makes a workspace of its own; name a workspace or ask for a fresh one, not both',
+      )
+    if (spec === undefined)
+      throw new AgentError(
+        400,
+        'TERMINALS_AGENT_PLACE',
+        `the kind "${params.kind}" names no spec to make a workspace from`,
+      )
+    // A DNS label of at most 31 characters, as hvm asks: the kind and the agent's own eight.
+    const name = `${params.kind.slice(0, 20)}-${id.slice(1)}`
+    const argv = ['hvm', 'apply', '-f', spec, '--name', name]
+    const done = await this.#host.exec(argv, params.on).catch((err: unknown) => ({
+      code: -1,
+      output: err instanceof Error ? err.message : String(err),
+    }))
+    if (done.code !== 0) {
+      this.#log.warn({ workspace: name, spec, code: done.code }, 'a workspace for an agent failed')
+      throw new AgentError(
+        502,
+        'TERMINALS_WORKSPACE_FAILED',
+        `${argv.join(' ')} failed (${String(done.code)}): ${done.output.trim().slice(-600)}`,
+      )
+    }
+    return name
   }
 
   // Attach, then open the session; an agent that never answers is ended rather than left half started.

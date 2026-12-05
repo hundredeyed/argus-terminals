@@ -19,6 +19,9 @@ const CHUNK = 4 * 1024 * 1024
 const MAX_CHUNK = 8 * 1024 * 1024
 // How long one read of an agent's file may take: a call herdr-core never answers would stop the agent's reader.
 const READ_MS = 60_000
+// The longest herdr-core lets a program run (machine.exec's timeout, seconds): a workspace's build and start.
+const EXEC_S = 600
+const words = (value: unknown) => (typeof value === 'string' ? Buffer.from(value, 'base64').toString('utf8') : '')
 
 // An agent's file from a byte on, through machine.exec rather than file.read: file.read counts lines from the start
 // and refuses a file over 64 MB, at any offset (2026-11-28: an agent's out.jsonl passed it, its reader saw nothing
@@ -130,6 +133,16 @@ export function hcHost(hc: Hc): AgentHost {
     forget: async (dir, on) => {
       const answer = await hc.call('machine.exec', { argv: ['rm', '-rf', '--', dir], ...(on !== undefined && { on }) })
       if (isObject(answer) && answer.code !== 0) throw new HcError('io', `${dir} could not be deleted`)
+    },
+    exec: async (argv, on) => {
+      const answer = await hc.call(
+        'machine.exec',
+        { argv, timeout: EXEC_S, ...(on !== undefined && { on }) },
+        (EXEC_S + 30) * 1000,
+      )
+      if (!isObject(answer) || typeof answer.code !== 'number')
+        throw new HcError('protocol', `machine.exec gave no exit code running ${argv[0] ?? ''}`)
+      return { code: answer.code, output: `${words(answer.stdout)}${words(answer.stderr)}` }
     },
     label: async (terminal, labels) => {
       await hc.call('terminal.label', { terminal, labels })
@@ -319,6 +332,12 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
                   "A running hvm workspace of that machine to run the agent in, over the kind's own: the adapter starts there through hvm exec, cwd is a folder of the workspace, and the agent's files stay on the machine.",
               }),
             ),
+            fresh: Type.Optional(
+              Type.Boolean({
+                description:
+                  "A workspace of the agent's own instead: hvm apply makes it on that machine from the kind's spec (its settings), under a new name (the kind and the agent's id), and the agent starts in it. Takes as long as the build, the boot and the hooks, up to ten minutes; the workspace stays when the agent ends. Not together with workspace.",
+              }),
+            ),
             name: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
             mode: Type.Optional(Type.String({ minLength: 1, maxLength: 100, description: 'A mode the agent offers.' })),
             prompt: Type.Optional(Type.String({ minLength: 1, maxLength: 1_000_000 })),
@@ -371,10 +390,11 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
                 workspace: Type.Optional(Type.String()),
                 cwd: Type.Optional(Type.String()),
                 mode: Type.Optional(Type.String()),
+                spec: Type.Optional(Type.String()),
               }),
               {
                 description:
-                  'The kinds whose settings name where and how their agents run: the hvm workspace, the folder to offer for a new one, the mode it is put in.',
+                  'The kinds whose settings name where and how their agents run: the hvm workspace, the folder to offer for a new one, the mode it is put in, the spec a fresh workspace is made from (fresh of agent.start).',
               },
             ),
           }),

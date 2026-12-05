@@ -74,6 +74,14 @@ export const settings = Type.Object(
                 'The folder a client offers for a new agent of this kind, absolute: a folder of the workspace when the kind has one. agent.start still takes its own cwd.',
             }),
           ),
+          spec: Type.Optional(
+            Type.String({
+              maxLength: 4096,
+              pattern: '^/',
+              description:
+                "An hvm.yaml on the agent's machine, absolute, with its Dockerfile.hvm and hvm.secrets.yaml beside it: an agent started with fresh gets a workspace of its own made from it (hvm apply -f <spec> --name <new name>).",
+            }),
+          ),
           mode: Type.Optional(
             Type.String({
               minLength: 1,

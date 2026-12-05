@@ -117,6 +117,11 @@ function localHost(root: string): AgentHost & { children: Map<string, Running> }
       children.delete(terminal)
     },
     picture: async (file) => fs.readFileSync(file),
+    exec: async (argv) => {
+      const [program = '', ...rest] = argv
+      const done = spawnSync(program, rest, { encoding: 'utf8' })
+      return { code: done.status ?? -1, output: `${done.stdout}${done.stderr}` }
+    },
     forget: async (dir) => {
       fs.rmSync(dir, { recursive: true, force: true })
     },
@@ -374,6 +379,61 @@ test('an agent in an hvm workspace: hvm exec carries the adapter there, and a re
     await later.prompt(id, 'two')
     await until(async () => (await lastTurn(later, id)) === 'end_turn', 'the second turn ended')
     assert.deepEqual((await entriesOf(later, id)).at(-2), { kind: 'agent', text: 'echo: two' })
+  } finally {
+    process.env.PATH = before
+  }
+})
+
+test('a fresh agent gets a workspace of its own: hvm apply makes it from the spec of its kind, then the agent starts in it', async () => {
+  const { host, root } = setup()
+  const bin = path.join(root, 'bin')
+  const calls = path.join(root, 'hvm.log')
+  fs.mkdirSync(bin)
+  // hvm: apply only says what it was asked (a spec that is not there fails as hvm does); exec runs in DIR here.
+  fs.writeFileSync(
+    path.join(bin, 'hvm'),
+    `#!/bin/sh\nprintf '%s\\n' "$*" >>"${calls}"\ncase "$1" in\napply) [ "$3" != /gone/hvm.yaml ] || { echo 'hvm: open /gone/hvm.yaml: no such file' >&2; exit 1; } ;;\nexec) cd "$4" || exit 1; shift 6; exec "$@" ;;\n*) exit 2 ;;\nesac\n`,
+    { mode: 0o755 },
+  )
+  const before = process.env.PATH
+  process.env.PATH = `${bin}${path.delimiter}${before ?? ''}`
+  try {
+    const manager = new Agents(
+      host,
+      {
+        fake: { argv: [process.execPath, FAKE], spec: '/specs/fake/hvm.yaml', cwd: root },
+        lost: { argv: [process.execPath, FAKE], spec: '/gone/hvm.yaml' },
+        plain: { argv: [process.execPath, FAKE] },
+      },
+      quiet,
+    )
+    managers.add(manager)
+    assert.deepEqual(manager.places(), {
+      fake: { cwd: root, spec: '/specs/fake/hvm.yaml' },
+      lost: { spec: '/gone/hvm.yaml' },
+    })
+
+    const started = await manager.start({ kind: 'fake', cwd: root, fresh: true })
+    const workspace = `fake-${started.id.slice(1)}`
+    assert.equal(started.workspace, workspace)
+    assert.deepEqual(fs.readFileSync(calls, 'utf8').trim().split('\n'), [
+      `apply -f /specs/fake/hvm.yaml --name ${workspace}`,
+      `exec --stdin --workdir ${root} ${workspace} -- ${process.execPath} ${FAKE}`,
+    ])
+    await manager.prompt(started.id, 'one')
+    await until(async () => (await lastTurn(manager, started.id)) === 'end_turn', 'the turn ended')
+
+    // What cannot be: no spec to make it from, a workspace named as well, an apply hvm refuses (its words in the error).
+    await assert.rejects(manager.start({ kind: 'plain', cwd: root, fresh: true }), { code: 'TERMINALS_AGENT_PLACE' })
+    await assert.rejects(manager.start({ kind: 'fake', cwd: root, fresh: true, workspace: 'box' }), {
+      code: 'TERMINALS_AGENT_PLACE',
+    })
+    await assert.rejects(manager.start({ kind: 'lost', cwd: root, fresh: true }), (err: any) => {
+      assert.equal(err.code, 'TERMINALS_WORKSPACE_FAILED')
+      assert.match(err.message, /hvm apply -f \/gone\/hvm.yaml --name lost-[0-9a-f]{8} failed \(1\): hvm: open/)
+      return true
+    })
+    assert.equal(manager.list().length, 1)
   } finally {
     process.env.PATH = before
   }

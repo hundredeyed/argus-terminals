@@ -646,7 +646,13 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
   the agent's files stay on the machine, `hvm exec --stdin --workdir <cwd> <workspace> -- <argv>` carries the
   adapter's stdin and stdout into the guest, `cwd` is a folder of the workspace, and `env` is set there with
   `env`. `workspace` of `agent.start` names another workspace for one agent. The workspace must be running, with the
-  adapter installed in it; the terminal then carries the labels `argus.workspace` and `argus.cwd` as well. A kind's
+  adapter installed in it; the terminal then carries the labels `argus.workspace` and `argus.cwd` as well. A kind
+  with `spec` (an `hvm.yaml` on the agent's machine, absolute, its `Dockerfile.hvm` and `hvm.secrets.yaml` beside it)
+  can give each agent a workspace of its own: `agent.start` with `"fresh": true` runs
+  `hvm apply -f <spec> --name <kind>-<the agent's id>` on the agent's machine, then starts the agent there. The
+  secrets are resolved on that machine, so the server needs nobody else for it; the start takes as long as the
+  build (once per spec), the boot and the hooks, at most ten minutes (give the client as long), the workspace stays
+  when the agent ends, and an apply hvm refuses is answered 502 `TERMINALS_WORKSPACE_FAILED` with hvm's own words. A kind's
   `cwd` is the folder a client offers for a new agent of it (`agent.start` still takes its own), and a kind's
   `mode` the mode its agents are put in when `agent.start` names none (how much they may do without asking; a start
   whose agent cannot be put in it fails and the agent is ended; an agent resumed later is not put in it again):
