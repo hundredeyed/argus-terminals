@@ -193,7 +193,8 @@ curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: appl
 
 ### An ACP agent: a conversation instead of a screen
 
-Start one (`kind` is an adapter of the settings; `on` a machine, for one elsewhere; `instructions`, text added to the
+Start one (`kind` is an adapter of the settings; `on` a machine, for one elsewhere; `workspace`, a running hvm
+workspace of that machine to run it in; `instructions`, text added to the
 agent's own system prompt, kept for the session and sent again when it is resumed; `prompt`, sent as the first prompt
 once the session is open). The answer comes once its session is open:
 
@@ -640,7 +641,12 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
   run on the agent's machine through `/bin/sh`, with the extra environment. The default runs the adapters through
   `npx` (Node and npm needed on that machine): `claude` is `@agentclientprotocol/claude-agent-acp@0.112.0` (it uses
   the Claude Code login of the machine's user), `codex` is `@agentclientprotocol/codex-acp@2.12.0`. Name an installed
-  adapter instead to start faster, and add kinds for other ACP agents. Setting `agents` replaces the whole default:
+  adapter instead to start faster, and add kinds for other ACP agents. A kind with `workspace` runs its agents
+  inside that hvm workspace (a microVM of the agent's machine, which needs the `hvm` command line): the terminal and
+  the agent's files stay on the machine, `hvm exec --stdin --workdir <cwd> <workspace> -- <argv>` carries the
+  adapter's stdin and stdout into the guest, `cwd` is a folder of the workspace, and `env` is set there with
+  `env`. `workspace` of `agent.start` names another workspace for one agent. The workspace must be running, with the
+  adapter installed in it; the terminal then carries the labels `argus.workspace` and `argus.cwd` as well. Setting `agents` replaces the whole default:
   list every kind wanted, `claude` and `codex` included. The variables `REX_*`, `HERDR_*`,
   `CLAUDECODE` and `CLAUDE_CODE_ENTRYPOINT` are removed before the adapter starts: inherited, they make an agent act
   on the session of whoever started herdr-core.

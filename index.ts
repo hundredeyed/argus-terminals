@@ -58,6 +58,13 @@ export const settings = Type.Object(
         {
           argv: Type.Array(Type.String({ minLength: 1, maxLength: 4096 }), { minItems: 1, maxItems: 100 }),
           env: Type.Optional(Type.Record(Type.String({ maxLength: 200 }), Type.String({ maxLength: 4096 }))),
+          workspace: Type.Optional(
+            Type.String({
+              pattern: '^[a-z0-9]([a-z0-9-]{0,29}[a-z0-9])?$',
+              description:
+                "The hvm workspace this kind's agents run in (through hvm exec on the agent's machine), when agent.start names none.",
+            }),
+          ),
         },
         { additionalProperties: false },
       ),
@@ -67,7 +74,7 @@ export const settings = Type.Object(
           codex: { argv: ['npx', '-y', '@agentclientprotocol/codex-acp@2.12.0'] },
         },
         description:
-          'The kinds of agent agent.start can run: each an ACP adapter, its command line and extra environment, run on the machine the agent is on.',
+          'The kinds of agent agent.start can run: each an ACP adapter, its command line and extra environment, run on the machine the agent is on, or in an hvm workspace of that machine (workspace).',
       },
     ),
   },

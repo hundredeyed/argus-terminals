@@ -27,6 +27,8 @@ const text = (value: unknown): string | undefined => (typeof value === 'string' 
 export interface Adapter {
   argv: string[]
   env?: Record<string, string>
+  // The hvm workspace this kind's agents run in, when agent.start names none.
+  workspace?: string
 }
 
 /** A terminal as herdr-core describes it, the facts this module reads. */
@@ -89,6 +91,53 @@ const LABEL_KIND = 'argus.kind'
 const LABEL_DIR = 'argus.dir'
 // The agent's name when it was renamed: herdr-core cannot rename a terminal, so the name a restart finds is kept here.
 const LABEL_NAME = 'argus.name'
+// An agent inside an hvm workspace: the workspace, and its folder there (its terminal's own folder is on the host).
+const LABEL_WORKSPACE = 'argus.workspace'
+const LABEL_CWD = 'argus.cwd'
+
+// What an agent's terminal runs and where. Inside an hvm workspace the terminal stays on the host, in the home folder,
+// and `hvm exec` carries the adapter's stdin and stdout into the guest: the adapter starts in the agent's folder there,
+// with its extra environment set by env(1), since hvm exec takes none.
+function launch(
+  adapter: Adapter,
+  workspace: string | undefined,
+  cwd: string,
+  home: string,
+): { argv: string[]; cwd: string; env: Record<string, string> } {
+  const env = adapter.env ?? {}
+  if (workspace === undefined) return { argv: adapter.argv, cwd, env }
+  const set = Object.entries(env).map(([name, value]) => `${name}=${value}`)
+  return {
+    argv: [
+      'hvm',
+      'exec',
+      '--stdin',
+      '--workdir',
+      cwd,
+      workspace,
+      '--',
+      ...(set.length === 0 ? [] : ['env', ...set]),
+      ...adapter.argv,
+    ],
+    cwd: home,
+    env: {},
+  }
+}
+
+const labelsOf = (agent: {
+  id: string
+  kind: string
+  dir: string
+  name: string
+  cwd: string
+  workspace: string | undefined
+}): Record<string, string> => ({
+  [LABEL_ID]: agent.id,
+  [LABEL_KIND]: agent.kind,
+  [LABEL_DIR]: agent.dir,
+  [LABEL_NAME]: agent.name,
+  ...(agent.workspace !== undefined && { [LABEL_WORKSPACE]: agent.workspace, [LABEL_CWD]: agent.cwd }),
+})
 
 // Variables a terminal may inherit that make an agent act on someone else's session (a Rex pane, a herdr pane, the
 // Claude Code that started the server). They are removed before the adapter starts.
@@ -198,6 +247,8 @@ export interface AgentView {
   kind: string
   cwd: string
   on?: string
+  // The hvm workspace the agent runs in; cwd is then a folder of that workspace.
+  workspace?: string
   terminal: string
   state: 'starting' | 'live' | 'finished'
   busy: boolean
@@ -289,6 +340,7 @@ class Agent {
   name: string
   cwd: string
   on: string | undefined
+  readonly workspace: string | undefined
   dir: string
   terminal: string
   state: AgentView['state']
@@ -368,6 +420,7 @@ class Agent {
       dir: string
       terminal: string
       state: AgentView['state']
+      workspace?: string | undefined
     },
     // The handler a module registered with serveMcp, if any, when a session opens or a request comes.
     mcp: () => McpHandler | undefined = () => undefined,
@@ -383,6 +436,7 @@ class Agent {
     this.dir = init.dir
     this.terminal = init.terminal
     this.on = machineOf(init.terminal)
+    this.workspace = init.workspace
     this.state = init.state
   }
 
@@ -393,6 +447,7 @@ class Agent {
       kind: this.kind,
       cwd: this.cwd,
       ...(this.on !== undefined && { on: this.on }),
+      ...(this.workspace !== undefined && { workspace: this.workspace }),
       terminal: this.terminal,
       state: this.state,
       busy: this.busy,
@@ -1249,6 +1304,8 @@ export interface StartParams {
   kind: string
   cwd: string
   on?: string
+  // An hvm workspace to run the agent in, on that machine; cwd is then a folder of the workspace.
+  workspace?: string
   name?: string
   mode?: string
   prompt?: string
@@ -1329,10 +1386,11 @@ export class Agents {
         id,
         kind,
         name: labels[LABEL_NAME] ?? facts.name ?? id,
-        cwd: facts.cwd ?? '',
+        cwd: labels[LABEL_CWD] ?? facts.cwd ?? '',
         dir,
         terminal: facts.address,
         state: facts.state === 'live' ? 'live' : 'finished',
+        workspace: labels[LABEL_WORKSPACE],
       })
       if (agent.state === 'live') live.push(agent)
     }
@@ -1429,15 +1487,26 @@ export class Agents {
     const home = await this.#host.home(params.on)
     const dir = `${home}/.local/state/argus-agents/${id}`
     const name = params.name ?? `${params.kind}-${id.slice(1, 5)}`
+    const workspace = params.workspace ?? adapter.workspace
+    const run = launch(adapter, workspace, params.cwd, home)
     const terminal = await this.#host.run({
-      argv: ['/bin/sh', '-c', SCRIPT, 'argus-agent', dir, ...adapter.argv],
-      cwd: params.cwd,
-      env: adapter.env ?? {},
+      argv: ['/bin/sh', '-c', SCRIPT, 'argus-agent', dir, ...run.argv],
+      cwd: run.cwd,
+      env: run.env,
       ...(params.on !== undefined && { on: params.on }),
       name,
-      labels: { [LABEL_ID]: id, [LABEL_KIND]: params.kind, [LABEL_DIR]: dir, [LABEL_NAME]: name },
+      labels: labelsOf({ id, kind: params.kind, dir, name, cwd: params.cwd, workspace }),
     })
-    const agent = this.#make({ id, kind: params.kind, name, cwd: params.cwd, dir, terminal, state: 'starting' }).fresh()
+    const agent = this.#make({
+      id,
+      kind: params.kind,
+      name,
+      cwd: params.cwd,
+      dir,
+      terminal,
+      state: 'starting',
+      workspace,
+    }).fresh()
     const systemPrompt =
       params.instructions === undefined
         ? undefined
@@ -1471,13 +1540,14 @@ export class Agents {
     const adapter = this.#adapters[old.kind]
     if (session === undefined || adapter === undefined)
       throw new AgentError(409, 'TERMINALS_AGENT_NO_SESSION', `agent "${id}" has no session to load`)
+    const run = launch(adapter, old.workspace, old.cwd, await this.#host.home(old.on))
     const terminal = await this.#host.run({
-      argv: ['/bin/sh', '-c', SCRIPT, 'argus-agent', old.dir, ...adapter.argv],
-      cwd: old.cwd,
-      env: adapter.env ?? {},
+      argv: ['/bin/sh', '-c', SCRIPT, 'argus-agent', old.dir, ...run.argv],
+      cwd: run.cwd,
+      env: run.env,
       ...(old.on !== undefined && { on: old.on }),
       name: old.name,
-      labels: { [LABEL_ID]: id, [LABEL_KIND]: old.kind, [LABEL_DIR]: old.dir, [LABEL_NAME]: old.name },
+      labels: labelsOf(old),
     })
     old.close()
     await this.#host.remove(old.terminal).catch(() => undefined)
@@ -1490,6 +1560,7 @@ export class Agents {
       dir: old.dir,
       terminal,
       state: 'starting',
+      workspace: old.workspace,
     })
     try {
       await agent.load()

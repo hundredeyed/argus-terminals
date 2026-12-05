@@ -148,6 +148,9 @@ const AgentView = Type.Object(
     kind: Type.String(),
     cwd: Type.String(),
     on: Type.Optional(Type.String()),
+    workspace: Type.Optional(
+      Type.String({ description: 'The hvm workspace the agent runs in; cwd is then a folder of that workspace.' }),
+    ),
     terminal: Type.String({ description: "herdr-core's terminal the agent runs in." }),
     state: Type.String({ description: 'starting, live or finished.' }),
     busy: Type.Boolean({ description: 'A turn is on: a prompt sent and not yet answered.' }),
@@ -309,6 +312,13 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
             kind: Type.String({ minLength: 1, maxLength: 50 }),
             cwd: Type.String({ minLength: 1, maxLength: 4096, description: 'The project folder, absolute.' }),
             on: Type.Optional(Type.String({ minLength: 1, maxLength: 200, description: 'A machine of machine.list.' })),
+            workspace: Type.Optional(
+              Type.String({
+                pattern: '^[a-z0-9]([a-z0-9-]{0,29}[a-z0-9])?$',
+                description:
+                  "A running hvm workspace of that machine to run the agent in, over the kind's own: the adapter starts there through hvm exec, cwd is a folder of the workspace, and the agent's files stay on the machine.",
+              }),
+            ),
             name: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
             mode: Type.Optional(Type.String({ minLength: 1, maxLength: 100, description: 'A mode the agent offers.' })),
             prompt: Type.Optional(Type.String({ minLength: 1, maxLength: 1_000_000 })),

@@ -329,6 +329,56 @@ test('an agent that died in its turn is resumed: history once, the lost turn mar
   assert.deepEqual(await entriesOf(later, id), expected)
 })
 
+test('an agent in an hvm workspace: hvm exec carries the adapter there, and a restart and a resume keep the workspace', async () => {
+  const { host, root, agents } = setup()
+  // hvm as the module calls it: exec --stdin --workdir DIR NAME -- CMD..., here run in DIR on this machine.
+  const bin = path.join(root, 'bin')
+  const guest = path.join(root, 'guest')
+  const calls = path.join(root, 'hvm.log')
+  fs.mkdirSync(bin)
+  fs.mkdirSync(guest)
+  fs.writeFileSync(
+    path.join(bin, 'hvm'),
+    `#!/bin/sh\nprintf '%s\\n' "$*" >>"${calls}"\n[ "$1 $2 $3 $6" = "exec --stdin --workdir --" ] || exit 2\ncd "$4" || exit 1\nshift 6\nexec "$@"\n`,
+    { mode: 0o755 },
+  )
+  const before = process.env.PATH
+  process.env.PATH = `${bin}${path.delimiter}${before ?? ''}`
+  try {
+    const manager = agents()
+    // The kind's own environment reaches the adapter through env(1): this one makes the fake take no steering.
+    const started = await manager.start({ kind: 'plain', cwd: guest, workspace: 'box' })
+    const { id } = started
+    assert.equal(started.workspace, 'box')
+    assert.equal(started.cwd, guest)
+    // The terminal itself is on the host, in the home folder: the agent's folder may not exist there.
+    assert.equal(host.children.get(started.terminal)?.facts.cwd, await host.home(undefined))
+    const node = process.execPath
+    assert.deepEqual(fs.readFileSync(calls, 'utf8').trim().split('\n'), [
+      `exec --stdin --workdir ${guest} box -- env FAKE_ACP_PLAIN=1 ${node} ${FAKE}`,
+    ])
+    await manager.prompt(id, 'one')
+    await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the first turn ended')
+
+    const later = agents()
+    await later.recover()
+    const found = (await later.get(id)).agent
+    assert.equal(found.workspace, 'box')
+    assert.equal(found.cwd, guest)
+
+    await later.kill(id)
+    await until(async () => (await later.get(id)).agent.state === 'finished', 'the agent ended')
+    const resumed = await later.resume(id)
+    assert.equal(resumed.workspace, 'box')
+    assert.equal(fs.readFileSync(calls, 'utf8').trim().split('\n').length, 2)
+    await later.prompt(id, 'two')
+    await until(async () => (await lastTurn(later, id)) === 'end_turn', 'the second turn ended')
+    assert.deepEqual((await entriesOf(later, id)).at(-2), { kind: 'agent', text: 'echo: two' })
+  } finally {
+    process.env.PATH = before
+  }
+})
+
 test('instructions join the system prompt, and stay with the agent when it is resumed', async () => {
   const { root, agents } = setup()
   const manager = agents()
