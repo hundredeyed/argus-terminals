@@ -755,7 +755,7 @@ test('the routes: the kinds, and refusals in Fastify’s shape', async () => {
       app.inject({ method: 'POST', url: `/api/terminals/${method}`, headers: auth, payload })
     const list = await post('agent.list', {})
     assert.equal(list.statusCode, 200)
-    assert.deepEqual(list.json(), { agents: [], kinds: ['claude', 'codex'] })
+    assert.deepEqual(list.json(), { agents: [], kinds: ['claude', 'codex'], places: {} })
     const missing = await post('agent.get', { agent: 'nobody' })
     assert.equal(missing.statusCode, 404)
     assert.deepEqual(missing.json(), {
@@ -934,4 +934,42 @@ test('out.jsonl is written slimmer: pictures to files (one per picture), what is
   assert.deepEqual(came, JSON.parse(lines[3] ?? ''))
   assert.match(JSON.parse(first ?? '')._at, ISO)
   assert.equal(fs.readFileSync(path.join(dir, 'pictures', files[0] ?? '')).toString('base64'), png)
+})
+
+test('the places: the kinds whose settings name a workspace, a folder or a mode, and no other', () => {
+  const made = new Agents(
+    localHost(fs.mkdtempSync(path.join(TMP, 'places-'))),
+    {
+      plain: { argv: ['x'] },
+      guest: { argv: ['x'], workspace: 'box', cwd: '/root/app', mode: 'auto' },
+      folder: { argv: ['x'], cwd: '/srv/app' },
+    },
+    quiet,
+  )
+  assert.deepEqual(made.places(), {
+    guest: { workspace: 'box', cwd: '/root/app', mode: 'auto' },
+    folder: { cwd: '/srv/app' },
+  })
+})
+
+test('a kind with a mode of its own: its agents start in it, a start names another, and one it cannot be put in is ended', async () => {
+  const { host, root } = setup()
+  const made = new Agents(
+    host,
+    {
+      free: { argv: [process.execPath, FAKE], mode: 'auto' },
+      wrong: { argv: [process.execPath, FAKE], mode: 'nothing-asked' },
+    },
+    quiet,
+  )
+  managers.add(made)
+  assert.equal((await made.start({ kind: 'free', cwd: root })).mode, 'auto')
+  assert.equal((await made.start({ kind: 'free', cwd: root, mode: 'default' })).mode, 'default')
+  await assert.rejects(
+    made.start({ kind: 'wrong', cwd: root }),
+    /mode "nothing-asked" of the kind "wrong" could not be set: the agent offers default, auto/,
+  )
+  // Not left running in a mode nobody chose.
+  const left = made.list().find((agent) => agent.kind === 'wrong')
+  assert.ok(left === undefined || left.state === 'finished' || left.error !== undefined)
 })

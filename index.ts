@@ -65,6 +65,23 @@ export const settings = Type.Object(
                 "The hvm workspace this kind's agents run in (through hvm exec on the agent's machine), when agent.start names none.",
             }),
           ),
+          cwd: Type.Optional(
+            Type.String({
+              minLength: 1,
+              maxLength: 4096,
+              pattern: '^/',
+              description:
+                'The folder a client offers for a new agent of this kind, absolute: a folder of the workspace when the kind has one. agent.start still takes its own cwd.',
+            }),
+          ),
+          mode: Type.Optional(
+            Type.String({
+              minLength: 1,
+              maxLength: 100,
+              description:
+                'The mode its agents are put in once the session is open, when agent.start names none: one the agent offers (how much it may do without asking). A start whose agent cannot be put in it fails, and the agent is ended.',
+            }),
+          ),
         },
         { additionalProperties: false },
       ),

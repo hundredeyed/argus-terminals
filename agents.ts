@@ -29,6 +29,17 @@ export interface Adapter {
   env?: Record<string, string>
   // The hvm workspace this kind's agents run in, when agent.start names none.
   workspace?: string
+  // The folder a client offers for a new agent of this kind (a folder of the workspace, when it has one).
+  cwd?: string
+  // The mode its agents are put in once the session is open, when agent.start names none.
+  mode?: string
+}
+
+/** Where and how a kind's agents run, as agent.list tells a client: what its form starts from. */
+export interface Place {
+  workspace?: string
+  cwd?: string
+  mode?: string
 }
 
 /** A terminal as herdr-core describes it, the facts this module reads. */
@@ -1333,6 +1344,20 @@ export class Agents {
     return Object.keys(this.#adapters)
   }
 
+  // The kinds whose settings name a workspace or a folder; the others run wherever agent.start says.
+  places(): Record<string, Place> {
+    const places: Record<string, Place> = {}
+    for (const [kind, adapter] of Object.entries(this.#adapters)) {
+      if (adapter.workspace === undefined && adapter.cwd === undefined && adapter.mode === undefined) continue
+      places[kind] = {
+        ...(adapter.workspace !== undefined && { workspace: adapter.workspace }),
+        ...(adapter.cwd !== undefined && { cwd: adapter.cwd }),
+        ...(adapter.mode !== undefined && { mode: adapter.mode }),
+      }
+    }
+    return places
+  }
+
   subscribe(listener: (event: AgentEvent) => void): () => void {
     this.#listeners.add(listener)
     return () => this.#listeners.delete(listener)
@@ -1513,9 +1538,25 @@ export class Agents {
         : { mode: 'append', content: [{ type: 'text', text: params.instructions }] }
     await this.#begin(agent, undefined, systemPrompt)
     if (params.mode !== undefined) await agent.setMode(params.mode)
+    else if (adapter.mode !== undefined) await this.#kindMode(agent, params.kind, adapter.mode)
     for (const [option, value] of Object.entries(params.options ?? {})) await agent.setOption(option, value)
     if (params.prompt !== undefined) await agent.prompt(params.prompt)
     return agent.view()
+  }
+
+  // The kind's own mode says how much its agents may do unasked. One that cannot be set is not left running in
+  // another mode, as if all were well: the agent is ended and the start fails.
+  async #kindMode(agent: Agent, kind: string, mode: string): Promise<void> {
+    try {
+      if (agent.modes.length > 0 && !agent.modes.some((m) => m.id === mode))
+        throw new Error(`the agent offers ${agent.modes.map((m) => m.id).join(', ')}`)
+      await agent.setMode(mode)
+    } catch (err) {
+      agent.error = `mode "${mode}" of the kind "${kind}" could not be set: ${err instanceof Error ? err.message : String(err)}`
+      this.#log.warn({ agent: agent.id, kind, mode }, agent.error)
+      await this.#host.kill(agent.terminal).catch(() => undefined)
+      throw new AgentError(502, 'TERMINALS_AGENT_FAILED', agent.error)
+    }
   }
 
   // Attach, then open the session; an agent that never answers is ended rather than left half started.

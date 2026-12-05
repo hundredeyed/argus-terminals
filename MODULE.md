@@ -646,7 +646,11 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
   the agent's files stay on the machine, `hvm exec --stdin --workdir <cwd> <workspace> -- <argv>` carries the
   adapter's stdin and stdout into the guest, `cwd` is a folder of the workspace, and `env` is set there with
   `env`. `workspace` of `agent.start` names another workspace for one agent. The workspace must be running, with the
-  adapter installed in it; the terminal then carries the labels `argus.workspace` and `argus.cwd` as well. Setting `agents` replaces the whole default:
+  adapter installed in it; the terminal then carries the labels `argus.workspace` and `argus.cwd` as well. A kind's
+  `cwd` is the folder a client offers for a new agent of it (`agent.start` still takes its own), and a kind's
+  `mode` the mode its agents are put in when `agent.start` names none (how much they may do without asking; a start
+  whose agent cannot be put in it fails and the agent is ended; an agent resumed later is not put in it again):
+  `agent.list` tells the three as `places`, `{ "claude": { "workspace": "clws-claude", "cwd": "/root/app", "mode": "auto" } }`. Setting `agents` replaces the whole default:
   list every kind wanted, `claude` and `codex` included. The variables `REX_*`, `HERDR_*`,
   `CLAUDECODE` and `CLAUDE_CODE_ENTRYPOINT` are removed before the adapter starts: inherited, they make an agent act
   on the session of whoever started herdr-core.

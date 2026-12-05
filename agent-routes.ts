@@ -362,12 +362,27 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
         description: 'The agents: the ones started here and the ones found again in herdr-core, live or finished.',
         body: Type.Optional(Type.Object({}, { additionalProperties: false })),
         response: {
-          200: Type.Object({ agents: Type.Array(AgentView), kinds: Type.Array(Type.String()) }),
+          200: Type.Object({
+            agents: Type.Array(AgentView),
+            kinds: Type.Array(Type.String()),
+            places: Type.Record(
+              Type.String(),
+              Type.Object({
+                workspace: Type.Optional(Type.String()),
+                cwd: Type.Optional(Type.String()),
+                mode: Type.Optional(Type.String()),
+              }),
+              {
+                description:
+                  'The kinds whose settings name where and how their agents run: the hvm workspace, the folder to offer for a new one, the mode it is put in.',
+              },
+            ),
+          }),
           ...errors,
         },
       },
     },
-    async () => ({ agents: agents.list(), kinds: agents.kinds() }),
+    async () => ({ agents: agents.list(), kinds: agents.kinds(), places: agents.places() }),
   )
 
   app.post(
