@@ -113,8 +113,12 @@ const LABEL_WORKSPACE = 'argus.workspace'
 const LABEL_CWD = 'argus.cwd'
 
 // What an agent's terminal runs and where. Inside an hvm workspace the terminal stays on the host, in the home folder,
-// and `hvm exec` carries the adapter's stdin and stdout into the guest: the adapter starts in the agent's folder there,
+// and `hvm exec` carries the adapter's stdin and stdout into the guest: the adapter starts in the agent's folder there
+// (made when it is not there yet),
 // with its extra environment set by env(1), since hvm exec takes none.
+// Inside the guest: make the agent's folder when it is not there yet, go into it, then become the adapter.
+const IN_FOLDER = 'mkdir -p -- "$0" && cd -- "$0" && exec "$@"'
+
 function launch(
   adapter: Adapter,
   workspace: string | undefined,
@@ -129,10 +133,13 @@ function launch(
       'hvm',
       'exec',
       '--stdin',
-      '--workdir',
-      cwd,
       workspace,
       '--',
+      // Not --workdir: hvm refuses a folder that is not there, and a new agent's often is not yet (2026-12-07).
+      'sh',
+      '-c',
+      IN_FOLDER,
+      cwd,
       ...(set.length === 0 ? [] : ['env', ...set]),
       ...adapter.argv,
     ],

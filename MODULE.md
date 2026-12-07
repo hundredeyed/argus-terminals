@@ -643,8 +643,8 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
   the Claude Code login of the machine's user), `codex` is `@agentclientprotocol/codex-acp@2.12.0`. Name an installed
   adapter instead to start faster, and add kinds for other ACP agents. A kind with `workspace` runs its agents
   inside that hvm workspace (a microVM of the agent's machine, which needs the `hvm` command line): the terminal and
-  the agent's files stay on the machine, `hvm exec --stdin --workdir <cwd> <workspace> -- <argv>` carries the
-  adapter's stdin and stdout into the guest, `cwd` is a folder of the workspace, and `env` is set there with
+  the agent's files stay on the machine, `hvm exec --stdin <workspace> -- <argv>` carries the adapter's stdin
+  and stdout into the guest, `cwd` is a folder of the workspace (made there when it is not there yet), and `env` is set there with
   `env`. `workspace` of `agent.start` names another workspace for one agent. The workspace must be running, with the
   adapter installed in it; the terminal then carries the labels `argus.workspace` and `argus.cwd` as well. A kind
   with `spec` (an `hvm.yaml` on the agent's machine, absolute, its `Dockerfile.hvm` and `hvm.secrets.yaml` beside it)

@@ -24,6 +24,8 @@ const TMP = path.join(import.meta.dirname, '.tmp')
 const FAKE = path.join(import.meta.dirname, 'fake-acp.ts')
 const WAIT_MS = 5000
 const quiet = { warn: () => undefined }
+// What the module runs in the guest before the adapter (agents.ts): the agent's folder made, then entered.
+const IN_FOLDER = 'mkdir -p -- "$0" && cd -- "$0" && exec "$@"'
 
 const killGroup = (pid: number) => {
   try {
@@ -336,15 +338,15 @@ test('an agent that died in its turn is resumed: history once, the lost turn mar
 
 test('an agent in an hvm workspace: hvm exec carries the adapter there, and a restart and a resume keep the workspace', async () => {
   const { host, root, agents } = setup()
-  // hvm as the module calls it: exec --stdin --workdir DIR NAME -- CMD..., here run in DIR on this machine.
+  // hvm as the module calls it: exec --stdin NAME -- CMD..., the command run here on this machine.
   const bin = path.join(root, 'bin')
   const guest = path.join(root, 'guest')
   const calls = path.join(root, 'hvm.log')
   fs.mkdirSync(bin)
-  fs.mkdirSync(guest)
+  // The agent's folder is not there: the start makes it.
   fs.writeFileSync(
     path.join(bin, 'hvm'),
-    `#!/bin/sh\nprintf '%s\\n' "$*" >>"${calls}"\n[ "$1 $2 $3 $6" = "exec --stdin --workdir --" ] || exit 2\ncd "$4" || exit 1\nshift 6\nexec "$@"\n`,
+    `#!/bin/sh\nprintf '%s\\n' "$*" >>"${calls}"\n[ "$1 $2 $4" = "exec --stdin --" ] || exit 2\nshift 4\nexec "$@"\n`,
     { mode: 0o755 },
   )
   const before = process.env.PATH
@@ -356,11 +358,12 @@ test('an agent in an hvm workspace: hvm exec carries the adapter there, and a re
     const { id } = started
     assert.equal(started.workspace, 'box')
     assert.equal(started.cwd, guest)
+    assert.ok(fs.statSync(guest).isDirectory(), 'the agent folder was made')
     // The terminal itself is on the host, in the home folder: the agent's folder may not exist there.
     assert.equal(host.children.get(started.terminal)?.facts.cwd, await host.home(undefined))
     const node = process.execPath
     assert.deepEqual(fs.readFileSync(calls, 'utf8').trim().split('\n'), [
-      `exec --stdin --workdir ${guest} box -- env FAKE_ACP_PLAIN=1 ${node} ${FAKE}`,
+      `exec --stdin box -- sh -c ${IN_FOLDER} ${guest} env FAKE_ACP_PLAIN=1 ${node} ${FAKE}`,
     ])
     await manager.prompt(id, 'one')
     await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the first turn ended')
@@ -392,7 +395,7 @@ test('a fresh agent gets a workspace of its own: hvm apply makes it from the spe
   // hvm: apply only says what it was asked (a spec that is not there fails as hvm does); exec runs in DIR here.
   fs.writeFileSync(
     path.join(bin, 'hvm'),
-    `#!/bin/sh\nprintf '%s\\n' "$*" >>"${calls}"\ncase "$1" in\napply) [ "$3" != /gone/hvm.yaml ] || { echo 'hvm: open /gone/hvm.yaml: no such file' >&2; exit 1; } ;;\nexec) cd "$4" || exit 1; shift 6; exec "$@" ;;\n*) exit 2 ;;\nesac\n`,
+    `#!/bin/sh\nprintf '%s\\n' "$*" >>"${calls}"\ncase "$1" in\napply) [ "$3" != /gone/hvm.yaml ] || { echo 'hvm: open /gone/hvm.yaml: no such file' >&2; exit 1; } ;;\nexec) shift 4; exec "$@" ;;\n*) exit 2 ;;\nesac\n`,
     { mode: 0o755 },
   )
   const before = process.env.PATH
@@ -418,7 +421,7 @@ test('a fresh agent gets a workspace of its own: hvm apply makes it from the spe
     assert.equal(started.workspace, workspace)
     assert.deepEqual(fs.readFileSync(calls, 'utf8').trim().split('\n'), [
       `apply -f /specs/fake/hvm.yaml --name ${workspace}`,
-      `exec --stdin --workdir ${root} ${workspace} -- ${process.execPath} ${FAKE}`,
+      `exec --stdin ${workspace} -- sh -c ${IN_FOLDER} ${root} ${process.execPath} ${FAKE}`,
     ])
     await manager.prompt(started.id, 'one')
     await until(async () => (await lastTurn(manager, started.id)) === 'end_turn', 'the turn ended')
