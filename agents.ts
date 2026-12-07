@@ -141,6 +141,19 @@ function launch(
   }
 }
 
+// herdr-core names a terminal with 1 to 32 of a-z 0-9 - _ ., a letter or digit first, and nothing shaped like an
+// address (t7). An agent's name is free ("Runshield", "отчёт"): the terminal gets the nearest name herdr-core takes,
+// and the agent's own stays in its label. One with nothing left of it is named after its id.
+function terminalName(name: string, id: string): string {
+  const near = name
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .slice(0, 32)
+    .replace(/-+$/, '')
+  return near === '' || /^t\d+$/.test(near) ? `agent-${id}` : near
+}
+
 const labelsOf = (agent: {
   id: string
   kind: string
@@ -1529,7 +1542,7 @@ export class Agents {
       cwd: run.cwd,
       env: run.env,
       ...(params.on !== undefined && { on: params.on }),
-      name,
+      name: terminalName(name, id),
       labels: labelsOf({ id, kind: params.kind, dir, name, cwd: params.cwd, workspace }),
     })
     const agent = this.#make({
@@ -1632,7 +1645,7 @@ export class Agents {
       cwd: run.cwd,
       env: run.env,
       ...(old.on !== undefined && { on: old.on }),
-      name: old.name,
+      name: terminalName(old.name, id),
       labels: labelsOf(old),
     })
     old.close()

@@ -506,6 +506,25 @@ test('settings: options given at the start are set, and agent.option changes one
   await assert.rejects(manager.option(started.id, 'nope', 'x'), { code: 'TERMINALS_AGENT_ERROR' })
 })
 
+test("an agent's name is free: its terminal gets the nearest name herdr-core takes, the agent keeps its own", async () => {
+  const { host, root, agents } = setup()
+  const manager = agents()
+  const named = async (name: string) => {
+    const agent = await manager.start({ kind: 'fake', cwd: root, name })
+    assert.equal(agent.name, name)
+    return host.children.get(agent.terminal)?.facts.name
+  }
+  assert.equal(await named('Runshield'), 'runshield')
+  assert.equal(await named('  My agent, №2!  '), 'my-agent-2')
+  assert.match((await named('отчёт')) ?? '', /^agent-a[0-9a-f]{8}$/)
+  assert.match((await named('T7')) ?? '', /^agent-a[0-9a-f]{8}$/)
+  assert.equal(await named('x'.repeat(40)), 'x'.repeat(32))
+  // And a restart finds the agent under its own name, from the label.
+  const later = agents()
+  await later.recover()
+  assert.ok(later.list().some((agent) => agent.name === 'Runshield'))
+})
+
 test('a rename is announced, outlives a restart of the server, and names the terminal of a resumed agent', async () => {
   const { root, agents, host } = setup()
   const manager = agents()
@@ -526,7 +545,7 @@ test('a rename is announced, outlives a restart of the server, and names the ter
   await later.rename(id, 'billing, done')
   await later.resume(id)
   const terminal = (await later.get(id)).agent.terminal
-  assert.equal(host.children.get(terminal)?.facts.name, 'billing, done')
+  assert.equal(host.children.get(terminal)?.facts.name, 'billing-done')
   assert.equal((await later.get(id)).agent.name, 'billing, done')
 })
 

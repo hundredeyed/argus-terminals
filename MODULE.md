@@ -293,7 +293,7 @@ saying what goes after the name; a prompt starting with `/name` runs one. `agent
 agent's program; `agent.resume` starts it again in a new terminal, with the same files, removes the old terminal, and loads its
 session, so the conversation goes on (the turn that was cut short is marked `interrupted`); `agent.rename`
 (`{"agent":"a1b2c3d4","name":"billing migration"}`) gives an agent, live or finished, another name, kept as the
-`argus.name` label of its terminal so a restart finds it (herdr-core cannot rename a terminal); `agent.rm` forgets a finished one and deletes
+`argus.name` label of its terminal so a restart finds it (herdr-core cannot rename a terminal); an agent's name is free text, and its terminal is named with the nearest name herdr-core takes (`Runshield` runs in `runshield`); `agent.rm` forgets a finished one and deletes
 its files on its machine (the journal module keeps the conversation). `agent.list` gives every agent and the kinds there are. `agent.search` (`{"query":"migration"}`) finds the
 entries of every conversation, finished agents included, that hold the words, with the agent, the entry's index and the
 words around them.
