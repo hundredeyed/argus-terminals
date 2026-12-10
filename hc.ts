@@ -63,6 +63,12 @@ export class Hc {
   #socket: net.Socket | null = null
   #framed = false
   #buffer = Buffer.alloc(0)
+  // What came since the buffer was last read, not yet joined to it, and how many bytes the buffer must hold before
+  // the next frame can be read. Joining every piece as it came copied a frame of megabytes (a read of an agent's
+  // file) once per piece: 11 of the 17 s reading a 254 MB file went there (2026-12-10).
+  #arrived: Buffer[] = []
+  #arrivedBytes = 0
+  #need = 0
   #nextId = 1
   #calls = new Map<number, Settle>()
   #streams = new Map<number, StreamHandler>()
@@ -203,7 +209,12 @@ export class Hc {
         socket.write(`${JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'hello', params: { framed: true } })}\n`)
       })
       socket.on('data', (chunk: Buffer) => {
-        this.#buffer = Buffer.concat([this.#buffer, chunk])
+        this.#arrived.push(chunk)
+        this.#arrivedBytes += chunk.length
+        if (this.#framed && this.#buffer.length + this.#arrivedBytes < this.#need) return
+        this.#buffer = Buffer.concat([this.#buffer, ...this.#arrived])
+        this.#arrived = []
+        this.#arrivedBytes = 0
         if (!this.#framed) {
           const end = this.#buffer.indexOf(0x0a)
           if (end === -1) return
@@ -245,6 +256,7 @@ export class Hc {
   }
 
   #frames(): void {
+    this.#need = 0
     while (this.#buffer.length >= HEADER) {
       const channel = this.#buffer.readUInt32LE(0)
       const kind = this.#buffer.readUInt8(4)
@@ -253,7 +265,10 @@ export class Hc {
         this.#socket?.destroy(new Error(`a frame of ${String(length)} bytes`))
         return
       }
-      if (this.#buffer.length < HEADER + length) return
+      if (this.#buffer.length < HEADER + length) {
+        this.#need = HEADER + length
+        return
+      }
       const payload = this.#buffer.subarray(HEADER, HEADER + length)
       this.#buffer = this.#buffer.subarray(HEADER + length)
       if (channel === 0) this.#reply(payload)
@@ -305,6 +320,9 @@ export class Hc {
     this.#framed = false
     this.#socket = null
     this.#buffer = Buffer.alloc(0)
+    this.#arrived = []
+    this.#arrivedBytes = 0
+    this.#need = 0
     this.#early.clear()
     for (const settle of this.#calls.values()) settle.reject(new HcError('unavailable', detail))
     this.#calls.clear()

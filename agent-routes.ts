@@ -25,8 +25,18 @@ const words = (value: unknown) => (typeof value === 'string' ? Buffer.from(value
 
 // An agent's file from a byte on, through machine.exec rather than file.read: file.read counts lines from the start
 // and refuses a file over 64 MB, at any offset (2026-11-28: an agent's out.jsonl passed it, its reader saw nothing
-// more, and its turn never ended). tail -c seeks. Exit 3: the file is not there yet.
-const READ_SCRIPT = 'test -e "$2" || exit 3; tail -c +"$1" "$2" | head -c "$3"'
+// more, and its turn never ended). Exit 3: the file is not there yet. The bytes are sought, not read past: the two
+// dd with count=0 only move the file's position (whole megabytes, then the rest, so no dd asks for a buffer of the
+// offset's size), and the third reads one block from there. `tail -c +N | head -c` gave the same bytes but macOS's
+// tail took 150 ms a chunk whatever the offset: a 254 MB file read in 27 s, and in 3 s this way (2026-12-10).
+const READ_SCRIPT = [
+  'test -e "$2" || exit 3',
+  'exec <"$2"',
+  'at=$(($1 - 1))',
+  '[ "$at" -lt 1048576 ] || dd bs=1048576 skip="$((at / 1048576))" count=0 2>/dev/null',
+  '[ "$((at % 1048576))" -eq 0 ] || dd bs="$((at % 1048576))" skip=1 count=0 2>/dev/null',
+  'dd bs="$3" count=1 2>/dev/null',
+].join('; ')
 // The length of the line at a byte, its newline included; 0 while it is still being written.
 const LINE_SCRIPT = [
   'n=$(tail -c +"$1" "$2" | head -n 1 | wc -c | tr -d " ")',

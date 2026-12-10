@@ -546,7 +546,8 @@ class Agent {
     for (let at = 0; ;) {
       const { lines, next } = await this.#host.read(`${this.dir}/in.jsonl`, this.on, at)
       if (next === at) break
-      sent.push(...lines)
+      // Not push(...lines): a chunk of short lines is more arguments than a call may take.
+      for (const line of lines) sent.push(line)
       at = next
     }
     for (const line of sent) {

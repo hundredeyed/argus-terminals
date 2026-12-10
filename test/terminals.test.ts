@@ -446,6 +446,30 @@ test("an agent's file is read by bytes: complete lines, from where the last read
     const second = await host.read(file, undefined, first.next)
     assert.deepEqual(second.lines, ['{"half":true}'])
     assert.equal(second.next, fs.statSync(file).size)
+
+    // A file of many megabytes: every read starts at the byte the last one ended on (on a megabyte's edge or not),
+    // and its answers, frames of megabytes that come in many pieces, give every line once.
+    const big = path.join(path.dirname(file), 'big.jsonl')
+    const lines = Array.from({ length: 9000 }, (_, i) => JSON.stringify({ i, text: 'ж'.repeat(500 + (i % 97)) }))
+    // Two megabytes exactly before the next line, so one read starts on the edge.
+    lines[0] = 'x'.repeat(2 * 1024 * 1024 - 1)
+    fs.writeFileSync(big, `${lines.join('\n')}\n`)
+    const got: string[] = []
+    for (let at = 2 * 1024 * 1024, reads = 0; ; reads += 1) {
+      assert.ok(reads < 100, 'the reading ends')
+      const part = await host.read(big, undefined, at)
+      if (part.next === at) break
+      for (const line of part.lines) got.push(line)
+      at = part.next
+    }
+    assert.equal(got.length, lines.length - 1)
+    assert.deepEqual(got, lines.slice(1))
+    // From a byte that is on no edge, and from past the end.
+    const from = Buffer.byteLength(`${lines.slice(0, 5000).join('\n')}\n`)
+    assert.equal((await host.read(big, undefined, from)).lines[0], lines[5000])
+    const size = fs.statSync(big).size
+    assert.deepEqual(await host.read(big, undefined, size), { lines: [], next: size })
+    assert.deepEqual(await host.read(big, undefined, size + 5), { lines: [], next: size + 5 })
   } finally {
     hc.close()
   }
