@@ -5,7 +5,7 @@
 // reads its messages from `out.jsonl` (by bytes, AgentHost.read), using the attach's output only as the signal that something came.
 // Everything this module knows about an agent is rebuilt from those two files, so a restart of the Argus server
 // loses nothing: the agent kept running in herdr-core, and the files hold every message, answered or not.
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 
 import { OUT_FILTER, STAMP } from './out-filter.ts'
 import type { Attachment } from './streams.ts'
@@ -111,6 +111,23 @@ const LABEL_NAME = 'argus.name'
 // An agent inside an hvm workspace: the workspace, and its folder there (its terminal's own folder is on the host).
 const LABEL_WORKSPACE = 'argus.workspace'
 const LABEL_CWD = 'argus.cwd'
+// How many entries of the conversation the operator has seen, and what was put off: `<until, ms, or 0>:<what>`.
+const LABEL_SEEN = 'argus.seen'
+const LABEL_SNOOZE = 'argus.snooze'
+
+/** What an agent waits for a person with, the most pressing first. */
+type WaitingReason = 'permission' | 'error' | 'unread'
+
+// A snooze as its label keeps it, and back; undefined for a label that is not one.
+const snoozeLabel = (snooze: { key: string; until?: number }): string => `${String(snooze.until ?? 0)}:${snooze.key}`
+function snoozeOf(label: string | undefined): { key: string; until?: number } | undefined {
+  const found = label === undefined ? null : /^(\d+):(.+)$/.exec(label)
+  if (found === null) return undefined
+  const [, until = '0', key = ''] = found
+  return { key, ...(until !== '0' && { until: Number(until) }) }
+}
+const seenOf = (label: string | undefined): number | undefined =>
+  label !== undefined && /^\d+$/.test(label) ? Number(label) : undefined
 
 // What an agent's terminal runs and where. Inside an hvm workspace the terminal stays on the host, in the home folder,
 // and `hvm exec` carries the adapter's stdin and stdout into the guest: the adapter starts in the agent's folder there
@@ -168,12 +185,16 @@ const labelsOf = (agent: {
   name: string
   cwd: string
   workspace: string | undefined
+  seen?: number | undefined
+  snooze?: { key: string; until?: number } | undefined
 }): Record<string, string> => ({
   [LABEL_ID]: agent.id,
   [LABEL_KIND]: agent.kind,
   [LABEL_DIR]: agent.dir,
   [LABEL_NAME]: agent.name,
   ...(agent.workspace !== undefined && { [LABEL_WORKSPACE]: agent.workspace, [LABEL_CWD]: agent.cwd }),
+  ...(agent.seen !== undefined && { [LABEL_SEEN]: String(agent.seen) }),
+  ...(agent.snooze !== undefined && { [LABEL_SNOOZE]: snoozeLabel(agent.snooze) }),
 })
 
 // Variables a terminal may inherit that make an agent act on someone else's session (a Rex pane, a herdr pane, the
@@ -312,6 +333,12 @@ export interface AgentView {
   usage?: Json
   pending: Permission[]
   entries: number
+  // How many entries the operator has seen (agent.seen, or a prompt sent); absent while that is not known.
+  seen?: number
+  // What the agent waits for a person with, and since when; absent when it waits for nothing, or that was put off.
+  waiting?: { reason: WaitingReason; since: string }
+  // What it waits with was put off (agent.snooze): until a time, or until it waits with something else.
+  snoozed?: { reason: WaitingReason; until?: string }
   error?: string
   updated: number
 }
@@ -398,6 +425,12 @@ class Agent {
   updated = Date.now()
   readonly entries: Entry[] = []
   readonly pending = new Map<string, Permission>()
+  // Entries the operator has seen; undefined until that is known (an agent of before 0.2.17, until it is read).
+  seen: number | undefined
+  snooze: { key: string; until?: number } | undefined
+  // What it waits with now (#waits), and since when.
+  #waitKey: string | undefined
+  #waitSince = 0
 
   readonly #host: AgentHost
   readonly #emit: (event: AgentEvent) => void
@@ -435,6 +468,7 @@ class Agent {
   /** A new agent: its files are empty, there is nothing to load. */
   fresh(): this {
     this.#loading = Promise.resolve()
+    this.seen = 0
     return this
   }
   // While the agent replays a loaded session (session/load), its updates are history already shown: skipped.
@@ -458,6 +492,8 @@ class Agent {
       terminal: string
       state: AgentView['state']
       workspace?: string | undefined
+      seen?: number | undefined
+      snooze?: { key: string; until?: number } | undefined
     },
     // The handler a module registered with serveMcp, if any, when a session opens or a request comes.
     mcp: () => McpHandler | undefined = () => undefined,
@@ -475,6 +511,89 @@ class Agent {
     this.on = machineOf(init.terminal)
     this.workspace = init.workspace
     this.state = init.state
+    this.seen = init.seen
+    this.snooze = init.snooze
+    this.#wakeLater()
+  }
+
+  // When a snooze's time comes the agent waits again: said to the listeners then, since nothing else changes.
+  #wakeLater(): void {
+    const until = this.snooze?.until
+    if (until === undefined || until <= Date.now()) return
+    // setTimeout takes 2^31 - 1 ms at most; a later time is looked at again then.
+    const timer = setTimeout(
+      () => {
+        this.#timers.delete(timer)
+        if (this.snooze?.until !== until) return
+        if (Date.now() < until) this.#wakeLater()
+        else this.#changed()
+      },
+      Math.min(until - Date.now(), 2 ** 31 - 1),
+    )
+    timer.unref()
+    this.#timers.add(timer)
+  }
+
+  // What the agent waits for a person with: a permission it asked, an error, or a turn that ended with entries the
+  // operator has not seen. The key tells one such wait from the next, so a snooze holds back only the one it was for.
+  #waits(): { reason: WaitingReason; key: string } | undefined {
+    const [asked] = this.pending.keys()
+    if (asked !== undefined) return { reason: 'permission', key: `permission:${asked}` }
+    if (this.error !== undefined)
+      return { reason: 'error', key: `error:${createHash('sha1').update(this.error).digest('hex').slice(0, 12)}` }
+    if (!this.busy && this.state !== 'starting' && this.seen !== undefined && this.entries.length > this.seen)
+      return { reason: 'unread', key: `unread:${String(this.entries.length)}` }
+    return undefined
+  }
+
+  // The same for a view: waiting, or snoozed while the snooze is for this very wait and its time has not come.
+  #waiting(): Pick<AgentView, 'waiting' | 'snoozed'> {
+    const waits = this.#waits()
+    if (waits === undefined) {
+      this.#waitKey = undefined
+      return {}
+    }
+    if (waits.key !== this.#waitKey) {
+      this.#waitKey = waits.key
+      // Found again after a restart, it has waited since it last changed, not since now.
+      this.#waitSince = this.#replaying || this.#waitSince === 0 ? this.updated : Date.now()
+    }
+    const { snooze } = this
+    if (snooze?.key === waits.key && (snooze.until === undefined || Date.now() < snooze.until))
+      return {
+        snoozed: {
+          reason: waits.reason,
+          ...(snooze.until !== undefined && { until: new Date(snooze.until).toISOString() }),
+        },
+      }
+    return { waiting: { reason: waits.reason, since: new Date(this.#waitSince).toISOString() } }
+  }
+
+  /** The operator has seen the conversation up to `entries` (all of it without): never back, never past its end. */
+  see(entries?: number): boolean {
+    const upTo = Math.min(entries ?? this.entries.length, this.entries.length)
+    if (this.seen !== undefined && upTo <= this.seen) return false
+    this.seen = upTo
+    this.#changed()
+    return true
+  }
+
+  /** Puts off what the agent waits with now, until a time or until it waits with something else; false when it waits with nothing. */
+  putOff(until: number | undefined): boolean {
+    const waits = this.#waits()
+    if (waits === undefined) return false
+    this.snooze = { key: waits.key, ...(until !== undefined && { until }) }
+    this.#wakeLater()
+    this.#changed()
+    return true
+  }
+
+  /** Ends a snooze. */
+  wake(): boolean {
+    if (this.snooze === undefined) return false
+    this.snooze = undefined
+    this.#changed()
+    return true
   }
 
   view(): AgentView {
@@ -503,6 +622,8 @@ class Agent {
       ...(this.usage !== undefined && { usage: this.usage }),
       pending: [...this.pending.values()],
       entries: this.entries.length,
+      ...(this.seen !== undefined && { seen: this.seen }),
+      ...this.#waiting(),
       ...(this.error !== undefined && { error: this.error }),
       updated: this.updated,
     }
@@ -571,6 +692,8 @@ class Agent {
     // A prompt whose turn has brought nothing yet, and whether a turn is still on.
     while (this.#placed < this.#prompts.length && this.#placed <= this.#turns) this.#place()
     this.busy = this.state !== 'finished' && this.#prompts.length > this.#turns
+    // An agent of before the operator's reading was kept: all it said so far counts as seen.
+    this.seen ??= this.entries.length
   }
 
   /** Reads what the agent wrote since the last read; reads run one after another. */
@@ -1446,6 +1569,8 @@ export class Agents {
         terminal: facts.address,
         state: facts.state === 'live' ? 'live' : 'finished',
         workspace: labels[LABEL_WORKSPACE],
+        seen: seenOf(labels[LABEL_SEEN]),
+        snooze: snoozeOf(labels[LABEL_SNOOZE]),
       })
       if (agent.state === 'live') live.push(agent)
     }
@@ -1668,6 +1793,8 @@ export class Agents {
       terminal,
       state: 'starting',
       workspace: old.workspace,
+      seen: old.seen,
+      snooze: old.snooze,
     })
     try {
       await agent.load()
@@ -1687,6 +1814,44 @@ export class Agents {
       throw new AgentError(400, 'TERMINALS_AGENT_EMPTY', 'a prompt needs words, an image or a file')
     const agent = this.#live(id)
     await agent.prompt(words, images, files)
+    // Who writes to an agent has read it: what it said before this prompt is seen.
+    if (agent.see()) this.#keep(agent)
+    return agent.view()
+  }
+
+  // The operator's reading and snooze, kept on the agent's terminal so a restart finds them. Not waited for: a
+  // label that could not be set costs only that, after a restart.
+  #keep(agent: Agent): void {
+    this.#host
+      .label(agent.terminal, {
+        ...(agent.seen !== undefined && { [LABEL_SEEN]: String(agent.seen) }),
+        [LABEL_SNOOZE]: agent.snooze === undefined ? '' : snoozeLabel(agent.snooze),
+      })
+      .catch((err: unknown) => {
+        this.#log.warn({ err, agent: agent.id }, "an agent's seen mark could not be kept")
+      })
+  }
+
+  /** The operator has seen the agent's conversation, up to `entries` or all of it; it must be read first. */
+  async seen(id: string, entries?: number): Promise<AgentView> {
+    const agent = this.#find(id)
+    await agent.load()
+    if (agent.see(entries)) this.#keep(agent)
+    return agent.view()
+  }
+
+  /** Puts off what the agent waits with, until `until` (ms) or until it waits with something else; `wake` ends it. */
+  snooze(id: string, until: number | undefined, wake = false): AgentView {
+    const agent = this.#find(id)
+    if (wake) {
+      if (agent.wake()) this.#keep(agent)
+      return agent.view()
+    }
+    if (until !== undefined && !(until > Date.now()))
+      throw new AgentError(400, 'TERMINALS_AGENT_SNOOZE', 'until is not in the future')
+    if (!agent.putOff(until))
+      throw new AgentError(409, 'TERMINALS_AGENT_NOT_WAITING', `agent "${id}" waits for nothing to put off`)
+    this.#keep(agent)
     return agent.view()
   }
 

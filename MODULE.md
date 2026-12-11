@@ -294,7 +294,17 @@ agent's program; `agent.resume` starts it again in a new terminal, with the same
 session, so the conversation goes on (the turn that was cut short is marked `interrupted`); `agent.rename`
 (`{"agent":"a1b2c3d4","name":"billing migration"}`) gives an agent, live or finished, another name, kept as the
 `argus.name` label of its terminal so a restart finds it (herdr-core cannot rename a terminal); an agent's name is free text, and its terminal is named with the nearest name herdr-core takes (`Runshield` runs in `runshield`); `agent.rm` forgets a finished one and deletes
-its files on its machine (the journal module keeps the conversation). `agent.list` gives every agent and the kinds there are. `agent.search` (`{"query":"migration"}`) finds the
+its files on its machine (the journal module keeps the conversation). `agent.list` gives every agent and the kinds there are. An agent that waits for a person says so
+in `waiting`: `{reason, since}`, where `reason` is `permission` (it asked before a tool, see `pending`), `error` (it
+failed) or `unread` (its turn ended and the operator has not seen all it said), the most pressing one, and `since` is
+when that began. What the operator has seen is `seen`, a count of entries: a client says `agent.seen`
+(`{"agent":"a1b2c3d4"}`, or with `"entries":42`) when it shows the conversation, and a prompt sent counts as a reading
+too, so every client agrees on who waits. `agent.snooze` (`{"agent":"a1b2c3d4"}`, or with
+`"until":"2026-12-12T09:00:00Z"`) puts the present wait off: `waiting` gives way to `snoozed` (`{reason, until?}`)
+until that time, or with no time until the agent waits with something else (another turn ends, another permission,
+another error); `{"wake":true}` ends it, and 409 `TERMINALS_AGENT_NOT_WAITING` answers a snooze of an agent that
+waits with nothing. Each change is an `agent` event, the end of a snooze's time too. A finished agent of before
+0.2.17 that was not read since the server started has no `seen` and is never `unread`. `agent.search` (`{"query":"migration"}`) finds the
 entries of every conversation, finished agents included, that hold the words, with the agent, the entry's index and the
 words around them.
 
@@ -679,7 +689,8 @@ picture shown again is one file) and the line keeps only its type, size and file
 file there is none, and the entries have their time only until the server restarts). A prompt carries when it was
 sent in its `_meta.argus.at`, in `in.jsonl`. They grow with the
 conversation; `agent.rm` deletes the folder of the agent it forgets (only a folder of that
-shape, `argus-agents/a` and eight hex digits). The module itself keeps nothing else. It reads `herdr-core.openrpc.json`
+shape, `argus-agents/a` and eight hex digits). What the operator has seen and put off is kept as labels of the
+agent's terminal (`argus.seen`, `argus.snooze`), beside its name. The module itself keeps nothing else. It reads `herdr-core.openrpc.json`
 (herdr-core 0.1.21's API, shipped beside its code) when herdr-core is not there at start. The terminals, their
 screens and history, docs and machines are herdr-core's, kept by that daemon; they outlive a restart of the Argus
 server and are gone only when herdr-core ends them.

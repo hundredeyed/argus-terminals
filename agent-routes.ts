@@ -232,6 +232,33 @@ const AgentView = Type.Object(
       { description: 'Permissions the agent asked for, unanswered.' },
     ),
     entries: Type.Integer({ description: 'How many entries the conversation has.' }),
+    seen: Type.Optional(
+      Type.Integer({
+        description:
+          'How many of them the operator has seen (agent.seen, or a prompt sent); absent while that is not known: a finished agent of before 0.2.17 not read yet.',
+      }),
+    ),
+    waiting: Type.Optional(
+      Type.Object(
+        {
+          reason: Type.String({
+            description:
+              'permission: it asked before a tool (pending); error: it failed (error); unread: its turn ended and the operator has not seen all it said. The most pressing one.',
+          }),
+          since: Type.String({ description: 'When it began to wait with this, ISO 8601.' }),
+        },
+        { description: 'What the agent waits for a person with; absent when nothing, or while that is snoozed.' },
+      ),
+    ),
+    snoozed: Type.Optional(
+      Type.Object(
+        { reason: Type.String(), until: Type.Optional(Type.String({ description: 'ISO 8601.' })) },
+        {
+          description:
+            'What it waits with was put off with agent.snooze: until that time, or with no time until it waits with something else (another turn ends, another permission, another error).',
+        },
+      ),
+    ),
     error: Type.Optional(Type.String()),
     updated: Type.Integer(),
   },
@@ -707,6 +734,62 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     async (request, reply) => {
       try {
         return { agent: await agents.rename(request.body.agent, request.body.name) }
+      } catch (err) {
+        return refuse(reply, err)
+      }
+    },
+  )
+
+  app.post(
+    '/agent.seen',
+    {
+      schema: {
+        description:
+          "The operator has seen the agent's conversation: all of it, or its first `entries` entries. A client says so when it shows the conversation, so that every client agrees on which agents wait to be read (waiting, reason unread). The mark only moves forward, and a prompt sent moves it too. Kept as a label of the agent's terminal (argus.seen).",
+        body: Type.Object(
+          { agent: AgentId, entries: Type.Optional(Type.Integer({ minimum: 0 })) },
+          { additionalProperties: false, examples: [{ agent: 'a1b2c3d4' }, { agent: 'a1b2c3d4', entries: 42 }] },
+        ),
+        response: { 200: Agent, ...errors },
+      },
+    },
+    async (request, reply) => {
+      try {
+        return { agent: await agents.seen(request.body.agent, request.body.entries) }
+      } catch (err) {
+        return refuse(reply, err)
+      }
+    },
+  )
+
+  app.post(
+    '/agent.snooze',
+    {
+      schema: {
+        description:
+          'Put off what the agent waits with now (its waiting becomes snoozed): until a time (until), or without one until it waits with something else; 409 when it waits with nothing. wake: true ends a snooze. Kept as a label of its terminal (argus.snooze).',
+        body: Type.Object(
+          {
+            agent: AgentId,
+            until: Type.Optional(Type.String({ maxLength: 40, description: 'ISO 8601, in the future.' })),
+            wake: Type.Optional(Type.Boolean()),
+          },
+          {
+            additionalProperties: false,
+            examples: [
+              { agent: 'a1b2c3d4' },
+              { agent: 'a1b2c3d4', until: '2026-12-12T09:00:00Z' },
+              { agent: 'a1b2c3d4', wake: true },
+            ],
+          },
+        ),
+        response: { 200: Agent, ...errors },
+      },
+    },
+    async (request, reply) => {
+      try {
+        const { agent, until, wake } = request.body
+        return { agent: agents.snooze(agent, until === undefined ? undefined : Date.parse(until), wake === true) }
       } catch (err) {
         return refuse(reply, err)
       }

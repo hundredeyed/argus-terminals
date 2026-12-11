@@ -1055,3 +1055,64 @@ test('a kind with a mode of its own: its agents start in it, a start names anoth
   const left = made.list().find((agent) => agent.kind === 'wrong')
   assert.ok(left === undefined || left.state === 'finished' || left.error !== undefined)
 })
+
+test('waiting: a turn that ended unseen, a permission asked; seeing it ends the wait, a snooze puts it off, a restart keeps both', async () => {
+  const { root, agents } = setup()
+  const first = agents()
+  const { id, seen } = await first.start({ kind: 'fake', cwd: root, mode: 'auto' })
+  assert.equal(seen, 0)
+  assert.equal(first.list()[0]?.waiting, undefined, 'a new agent waits for nothing')
+
+  // A prompt is a reading of what came before it; the turn it starts ends unseen.
+  await first.prompt(id, 'hello')
+  assert.equal((await first.get(id)).agent.waiting, undefined, 'not while its turn is on')
+  await until(async () => (await lastTurn(first, id)) === 'end_turn', 'the turn ended')
+  const ended = (await first.get(id)).agent
+  assert.equal(ended.seen, 1)
+  assert.equal(ended.waiting?.reason, 'unread')
+  assert.ok(!Number.isNaN(Date.parse(ended.waiting.since)))
+
+  // Put off with no time: until it waits with something else.
+  assert.throws(() => first.snooze(id, Date.now() - 1000), { code: 'TERMINALS_AGENT_SNOOZE' })
+  const off = first.snooze(id, undefined)
+  assert.equal(off.waiting, undefined)
+  assert.deepEqual(off.snoozed, { reason: 'unread' })
+  first.close()
+
+  // The server comes back: the mark and the snooze were kept on the terminal.
+  const second = agents()
+  await second.recover()
+  const back = (await second.get(id)).agent
+  assert.equal(back.seen, 1)
+  assert.deepEqual(back.snoozed, { reason: 'unread' })
+  assert.equal(second.snooze(id, undefined, true).waiting?.reason, 'unread', 'woken, it waits again')
+  second.snooze(id, undefined)
+
+  // Another wait is not the one put off: a permission asked shows at once, before the unread words.
+  await second.prompt(id, 'permission please')
+  await until(async () => (await second.get(id)).agent.pending.length === 1, 'the permission was asked')
+  const asked = (await second.get(id)).agent
+  assert.equal(asked.waiting?.reason, 'permission')
+  assert.equal(asked.snoozed, undefined)
+  // Put off until a time: it waits again when the time has come, and the listeners are told.
+  const told: AgentEvent[] = []
+  second.subscribe((event) => told.push(event))
+  assert.equal(second.snooze(id, Date.now() + 300).snoozed?.reason, 'permission')
+  await until(
+    () => told.some((e) => e.type === 'agent' && e.agent.waiting?.reason === 'permission'),
+    'the snooze ended',
+  )
+
+  second.decide(id, '#901', 'allow')
+  await until(async () => (await lastTurn(second, id)) === 'end_turn', 'the turn ended')
+  assert.equal((await second.get(id)).agent.waiting?.reason, 'unread')
+  // Seen in part, it still waits; seen whole, it does not, and the mark never goes back.
+  const total = (await second.get(id)).agent.entries
+  assert.equal((await second.seen(id, total - 1)).waiting?.reason, 'unread')
+  const read = await second.seen(id)
+  assert.equal(read.seen, total)
+  assert.equal(read.waiting, undefined)
+  assert.equal((await second.seen(id, 1)).seen, total)
+  assert.throws(() => second.snooze(id, undefined), { code: 'TERMINALS_AGENT_NOT_WAITING' })
+  await assert.rejects(second.seen('nobody'), { code: 'TERMINALS_AGENT_NOT_FOUND' })
+})
