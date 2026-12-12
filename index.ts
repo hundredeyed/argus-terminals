@@ -96,7 +96,19 @@ export const settings = Type.Object(
       {
         default: {
           claude: { argv: ['npx', '-y', '@agentclientprotocol/claude-agent-acp@0.112.0'] },
-          codex: { argv: ['npx', '-y', '@agentclientprotocol/codex-acp@2.14.0'] },
+          // codex-acp 2.14.0 takes codex ^0.176 for itself (0.x: never 0.177); the codex beside it is the one CODEX_PATH runs.
+          codex: {
+            argv: [
+              'npx',
+              '-y',
+              '-p',
+              '@openai/codex@0.177.3',
+              '-p',
+              '@agentclientprotocol/codex-acp@2.14.0',
+              'codex-acp',
+            ],
+            env: { CODEX_PATH: 'codex' },
+          },
         },
         description:
           'The kinds of agent agent.start can run: each an ACP adapter, its command line and extra environment, run on the machine the agent is on, or in an hvm workspace of that machine (workspace).',

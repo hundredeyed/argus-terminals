@@ -663,7 +663,8 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
 - `agents`: the kinds `agent.start` can run, each `{ "argv": [...], "env": {...} }`: an ACP adapter's command line,
   run on the agent's machine through `/bin/sh`, with the extra environment. The default runs the adapters through
   `npx` (Node and npm needed on that machine): `claude` is `@agentclientprotocol/claude-agent-acp@0.112.0` (it uses
-  the Claude Code login of the machine's user), `codex` is `@agentclientprotocol/codex-acp@2.14.0`. Name an installed
+  the Claude Code login of the machine's user), `codex` is `@agentclientprotocol/codex-acp@2.14.0`
+  running `@openai/codex@0.177.3` (`CODEX_PATH`: the adapter's own codex is too old for the newest models). Name an installed
   adapter instead to start faster, and add kinds for other ACP agents. A kind with `workspace` runs its agents
   inside that hvm workspace (a microVM of the agent's machine, which needs the `hvm` command line): the terminal and
   the agent's files stay on the machine, `hvm exec --stdin <workspace> -- <argv>` carries the adapter's stdin
@@ -688,7 +689,8 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
 { "modules": { "terminals": { "settings": { "session": "work", "reconnectMs": 500,
   "agents": {
     "claude": { "argv": ["claude-agent-acp"], "env": { "CLAUDE_CODE_EXECUTABLE": "/home/me/.local/bin/claude" } },
-    "codex": { "argv": ["npx", "-y", "@agentclientprotocol/codex-acp@2.14.0"] } } } } } }
+    "codex": { "argv": ["npx", "-y", "-p", "@openai/codex@0.177.3", "-p", "@agentclientprotocol/codex-acp@2.14.0", "codex-acp"],
+      "env": { "CODEX_PATH": "codex" } } } } } } }
 ```
 
 ## Storage
