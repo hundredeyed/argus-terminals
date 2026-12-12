@@ -96,7 +96,7 @@ export const settings = Type.Object(
       {
         default: {
           claude: { argv: ['npx', '-y', '@agentclientprotocol/claude-agent-acp@0.112.0'] },
-          codex: { argv: ['npx', '-y', '@agentclientprotocol/codex-acp@2.12.0'] },
+          codex: { argv: ['npx', '-y', '@agentclientprotocol/codex-acp@2.14.0'] },
         },
         description:
           'The kinds of agent agent.start can run: each an ACP adapter, its command line and extra environment, run on the machine the agent is on, or in an hvm workspace of that machine (workspace).',
