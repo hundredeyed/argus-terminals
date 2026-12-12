@@ -295,9 +295,22 @@ session, so the conversation goes on (the turn that was cut short is marked `int
 (`{"agent":"a1b2c3d4","name":"billing migration"}`) gives an agent, live or finished, another name, kept as the
 `argus.name` label of its terminal so a restart finds it (herdr-core cannot rename a terminal); an agent's name is free text, and its terminal is named with the nearest name herdr-core takes (`Runshield` runs in `runshield`); `agent.rm` forgets a finished one and deletes
 its files on its machine (the journal module keeps the conversation). `agent.list` gives every agent and the kinds there are. An agent that waits for a person says so
-in `waiting`: `{reason, since}`, where `reason` is `permission` (it asked before a tool, see `pending`), `error` (it
-failed) or `unread` (its turn ended and the operator has not seen all it said), the most pressing one, and `since` is
-when that began. What the operator has seen is `seen`, a count of entries: a client says `agent.seen`
+in `waiting`: `{reason, since}`, where `reason` is `permission` (it asked before a tool, see `pending`), `question`
+(it asked the person in a form, see `questions`), `error` (it failed) or `unread` (its turn ended and the operator has
+not seen all it said), the most pressing one in that order, and `since` is when that began. `questions` lists the
+questions it asked in a form and still waits on (ACP `elicitation/create`, offered to every agent in `initialize`;
+Claude's adapter then asks its `AskUserQuestion` this way): `{request, toolCallId?, message, schema, fields}`, where `schema`
+is the form as the agent sent it, a JSON Schema object whose `properties` are the fields, and `fields` their names
+in the agent's order (a string with `oneOf` of
+`{const, title, description?}` is one choice, an array whose `items` have `anyOf` is several, a plain string, number
+or boolean is typed in; Claude sends `question_<n>` with the options and `question_<n>_custom` for the person's own
+words; Codex sends the question's text as the field's `title`, and `<name>_note` for the words). `agent.answer` answers one:
+`{"agent":"a1b2c3d4","request":"#5","action":"accept","content":{"question_0":"Staging"}}` sends the fields' values
+(a choice is the `const` picked), `"action":"decline"` skips it (the agent goes on without an answer) and
+`"action":"cancel"` aborts the tool call that asked; 404 `TERMINALS_QUESTION_NOT_FOUND` for a request that is not
+asked. The agent's turn stays on while it asks; `agent.cancel` answers its questions `cancel`, and a question the
+agent takes back itself (`$/cancel_request`) leaves the list. A restart keeps them: they are read again from the
+agent's files. What the operator has seen is `seen`, a count of entries: a client says `agent.seen`
 (`{"agent":"a1b2c3d4"}`, or with `"entries":42`) when it shows the conversation, and a prompt sent counts as a reading
 too, so every client agrees on who waits. `agent.snooze` (`{"agent":"a1b2c3d4"}`, or with
 `"until":"2026-12-12T09:00:00Z"`) puts the present wait off: `waiting` gives way to `snoozed` (`{reason, until?}`)

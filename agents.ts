@@ -116,7 +116,20 @@ const LABEL_SEEN = 'argus.seen'
 const LABEL_SNOOZE = 'argus.snooze'
 
 /** What an agent waits for a person with, the most pressing first. */
-type WaitingReason = 'permission' | 'error' | 'unread'
+type WaitingReason = 'permission' | 'question' | 'error' | 'unread'
+
+/** A question the agent asked the person in a form (ACP elicitation/create, as Claude's AskUserQuestion does). */
+export interface Question {
+  // The request; answer it with agent.answer.
+  request: string
+  toolCallId?: string
+  // What is asked: the one question itself, or a line above several.
+  message: string
+  // The form, as the agent sent it (requestedSchema): a JSON Schema object whose properties are the fields.
+  schema: Json
+  // The fields' names in the order the agent gave them: a client whose JSON reader loses an object's order has it here.
+  fields: string[]
+}
 
 // A snooze as its label keeps it, and back; undefined for a label that is not one.
 const snoozeLabel = (snooze: { key: string; until?: number }): string => `${String(snooze.until ?? 0)}:${snooze.key}`
@@ -332,6 +345,8 @@ export interface AgentView {
   plan?: unknown[]
   usage?: Json
   pending: Permission[]
+  // The questions it asked the person in a form, unanswered (answer with agent.answer), the oldest first.
+  questions: Question[]
   entries: number
   // How many entries the operator has seen (agent.seen, or a prompt sent); absent while that is not known.
   seen?: number
@@ -425,6 +440,7 @@ class Agent {
   updated = Date.now()
   readonly entries: Entry[] = []
   readonly pending = new Map<string, Permission>()
+  readonly questions = new Map<string, Question>()
   // Entries the operator has seen; undefined until that is known (an agent of before 0.2.17, until it is read).
   seen: number | undefined
   snooze: { key: string; until?: number } | undefined
@@ -438,7 +454,11 @@ class Agent {
   // Every request this side sent, by id, in the order sent: read back from in.jsonl after a restart.
   readonly #requests = new Map<string, { method: string; params: Json }>()
   // The agent's requests this side answered, by id.
+  // The agent's requests that were answered, each as `<run>:<id>` (#key): a run of the adapter (one initialize) counts
+  // its requests from the start, so a resumed agent asks under the ids of the run before.
   readonly #answered = new Set<string>()
+  // The runs so far, by what the agent wrote (its answers to initialize).
+  #runs = 0
   readonly #serving: () => McpHandler | undefined
   readonly #waiters = new Map<string, Waiter>()
   readonly #tools = new Map<string, number>()
@@ -534,11 +554,13 @@ class Agent {
     this.#timers.add(timer)
   }
 
-  // What the agent waits for a person with: a permission it asked, an error, or a turn that ended with entries the
-  // operator has not seen. The key tells one such wait from the next, so a snooze holds back only the one it was for.
+  // What the agent waits for a person with: a permission it asked, a question it asked, an error, or a turn that
+  // ended with entries the operator has not seen. The key tells one such wait from the next, so a snooze holds back only the one it was for.
   #waits(): { reason: WaitingReason; key: string } | undefined {
     const [asked] = this.pending.keys()
     if (asked !== undefined) return { reason: 'permission', key: `permission:${asked}` }
+    const [question] = this.questions.keys()
+    if (question !== undefined) return { reason: 'question', key: `question:${question}` }
     if (this.error !== undefined)
       return { reason: 'error', key: `error:${createHash('sha1').update(this.error).digest('hex').slice(0, 12)}` }
     if (!this.busy && this.state !== 'starting' && this.seen !== undefined && this.entries.length > this.seen)
@@ -621,6 +643,7 @@ class Agent {
       ...(this.plan !== undefined && { plan: this.plan }),
       ...(this.usage !== undefined && { usage: this.usage }),
       pending: [...this.pending.values()],
+      questions: [...this.questions.values()],
       entries: this.entries.length,
       ...(this.seen !== undefined && { seen: this.seen }),
       ...this.#waiting(),
@@ -671,6 +694,7 @@ class Agent {
       for (const line of lines) sent.push(line)
       at = next
     }
+    let run = 0
     for (const line of sent) {
       const message = parse(line)
       if (message === undefined) continue
@@ -678,9 +702,10 @@ class Agent {
       const method = text(message.method)
       if (id !== undefined && method !== undefined) {
         this.#requests.set(id, { method, params: isJson(message.params) ? message.params : {} })
+        if (method === 'initialize') run += 1
         if (method === 'session/prompt') this.#prompts.push(promptOf(message.params))
       } else if (id !== undefined) {
-        this.#answered.add(id)
+        this.#answered.add(`${String(run)}:${id}`)
       }
     }
     this.#replaying = true
@@ -807,6 +832,7 @@ class Agent {
     this.state = 'finished'
     this.busy = false
     this.pending.clear()
+    this.questions.clear()
     for (const [id, waiter] of this.#waiters) {
       this.#waiters.delete(id)
       waiter.reject(new AgentError(409, 'TERMINALS_AGENT_ENDED', reason))
@@ -858,12 +884,16 @@ class Agent {
 
   answer(id: string, result: Json): void {
     this.#write({ id: numericOr(id), result })
-    this.#answered.add(id)
+    this.#answered.add(this.#key(id))
+  }
+
+  #key(id: string): string {
+    return `${String(this.#runs)}:${id}`
   }
 
   #refuse(id: string, code: number, message: string): void {
     this.#write({ id: numericOr(id), error: { code, message } })
-    this.#answered.add(id)
+    this.#answered.add(this.#key(id))
   }
 
   // MARK: Conversation
@@ -882,7 +912,12 @@ class Agent {
   async open(resume: string | undefined, systemPrompt?: Json): Promise<void> {
     await this.request('initialize', {
       protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      // elicitation.form: the agent may ask the person in a form (Claude's adapter then turns AskUserQuestion on).
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+        elicitation: { form: {} },
+      },
       clientInfo: { name: 'argus', title: 'Argus', version: '0.2.0' },
     })
     // session/load reuses the prompt saved in the conversation. Add the gateway's instructions only once.
@@ -981,6 +1016,8 @@ class Agent {
     for (const permission of this.pending.values())
       this.answer(permission.request, { outcome: { outcome: 'cancelled' } })
     this.pending.clear()
+    for (const question of this.questions.values()) this.answer(question.request, { action: 'cancel' })
+    this.questions.clear()
     this.notify('session/cancel', { sessionId: this.sessionId })
     this.#changed()
     // The turn's end comes from out.jsonl like everything else: read it now, should a signal have been missed.
@@ -1000,6 +1037,18 @@ class Agent {
         : { outcome: { outcome: 'selected', optionId: option } },
     )
     this.pending.delete(request)
+    this.#changed()
+  }
+
+  /**
+   * Answers a question the agent asked in a form: accept with the fields' values, decline (the person skips it; the
+   * agent goes on without an answer) or cancel (the tool call that asked is aborted).
+   */
+  reply(request: string, action: 'accept' | 'decline' | 'cancel', content: Json | undefined): void {
+    if (!this.questions.has(request))
+      throw new AgentError(404, 'TERMINALS_QUESTION_NOT_FOUND', `agent "${this.id}" asks nothing as ${request}`)
+    this.answer(request, action === 'accept' ? { action, content: content ?? {} } : { action })
+    this.questions.delete(request)
     this.#changed()
   }
 
@@ -1055,7 +1104,8 @@ class Agent {
     else if (id !== undefined && method !== undefined) this.#asked(id, method, message.params)
     else if (method === 'session/update' && isJson(message.params)) {
       if (this.#skipUntil === undefined && isJson(message.params.update)) this.#update(message.params.update)
-    }
+    } else if (method === '$/cancel_request' && isJson(message.params))
+      this.#withdrawn(idOf({ id: message.params.requestId }))
   }
 
   #response(id: string, message: Json): void {
@@ -1071,6 +1121,11 @@ class Agent {
     if (sent === undefined) return
     switch (sent.method) {
       case 'initialize': {
+        // Another run: what the run before asked and was never answered, nobody waits for any more.
+        this.#runs += 1
+        this.pending.clear()
+        this.questions.clear()
+        this.#owed.clear()
         const capabilities = isJson(result) && isJson(result.agentCapabilities) ? result.agentCapabilities : {}
         const prompts = isJson(capabilities.promptCapabilities) ? capabilities.promptCapabilities : {}
         this.images = prompts.image === true
@@ -1137,9 +1192,19 @@ class Agent {
     }
   }
 
+  // The agent took a request back (ACP $/cancel_request), as it does with a question whose tool call was aborted: it
+  // waits for no answer any more, and none is sent.
+  #withdrawn(id: string | undefined): void {
+    if (id === undefined) return
+    this.#owed.delete(id)
+    if (!this.pending.delete(id) && !this.questions.delete(id)) return
+    this.#answered.add(this.#key(id))
+    this.#changed()
+  }
+
   #asked(id: string, method: string, params: unknown): void {
     if (method === 'session/request_permission' && isJson(params)) {
-      if (this.#answered.has(id)) return
+      if (this.#answered.has(this.#key(id))) return
       const toolCall = isJson(params.toolCall) ? params.toolCall : {}
       const options = Array.isArray(params.options)
         ? params.options
@@ -1157,16 +1222,32 @@ class Agent {
       this.#changed()
       return
     }
+    // A question in a form (elicitation/create, mode form: the one mode offered in initialize). Claude's adapter asks
+    // AskUserQuestion this way, and passes on the forms of MCP servers.
+    if (method === 'elicitation/create' && isJson(params) && params.mode === 'form') {
+      if (this.#answered.has(this.#key(id))) return
+      const toolCallId = text(params.toolCallId)
+      const schema = isJson(params.requestedSchema) ? params.requestedSchema : { type: 'object', properties: {} }
+      this.questions.set(id, {
+        request: id,
+        ...(toolCallId !== undefined && { toolCallId }),
+        message: text(params.message) ?? '',
+        schema,
+        fields: isJson(schema.properties) ? Object.keys(schema.properties) : [],
+      })
+      this.#changed()
+      return
+    }
     // An MCP request to Argus's server: served live, by the module that serves agents' tools. One seen while the files
     // are read again after a restart is owed an answer like any other request, and refused.
     const handler = this.#serving()
     if (method === 'mcp/message' && isJson(params) && handler !== undefined && !this.#replaying) {
-      if (this.#answered.has(id) || this.state === 'finished' || this.#attachment === undefined) return
+      if (this.#answered.has(this.#key(id)) || this.state === 'finished' || this.#attachment === undefined) return
       void this.#serveMcp(id, handler, params)
       return
     }
     // Nothing else was offered in initialize (no fs, no terminal): say so, unless it was said before a restart.
-    if (this.#answered.has(id) || this.state === 'finished') return
+    if (this.#answered.has(this.#key(id)) || this.state === 'finished') return
     if (this.#attachment === undefined) this.#owed.set(id, method)
     else this.#refuse(id, -32601, `${method} is not supported by this client`)
   }
@@ -1174,10 +1255,10 @@ class Agent {
   async #serveMcp(id: string, handler: McpHandler, message: Json): Promise<void> {
     try {
       const outcome = await handler({ agent: this.view(), message })
-      if (!this.#answered.has(id)) this.answer(id, outcome)
+      if (!this.#answered.has(this.#key(id))) this.answer(id, outcome)
     } catch (err) {
       this.#log.warn({ err, agent: this.id }, 'an MCP request of an agent failed')
-      if (!this.#answered.has(id)) this.#refuse(id, -32603, 'the MCP request failed')
+      if (!this.#answered.has(this.#key(id))) this.#refuse(id, -32603, 'the MCP request failed')
     }
   }
 
@@ -1858,6 +1939,12 @@ export class Agents {
   cancel(id: string): AgentView {
     const agent = this.#live(id)
     agent.cancel()
+    return agent.view()
+  }
+
+  reply(id: string, request: string, action: 'accept' | 'decline' | 'cancel', content: Json | undefined): AgentView {
+    const agent = this.#live(id)
+    agent.reply(request, action, content)
     return agent.view()
   }
 

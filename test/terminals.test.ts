@@ -88,7 +88,7 @@ test('every herdr-core method is a route, described by herdr-core; the two strea
   const agentRoutes: unknown[] = skill.endpoints.filter((e: { url: string }) =>
     e.url.startsWith('/api/terminals/agent.'),
   )
-  assert.equal(agentRoutes.length, 17)
+  assert.equal(agentRoutes.length, 18)
   assert.equal(skill.endpoints.length, methods.length + agentRoutes.length)
   for (const m of methods) {
     const streamed = m.name === 'terminal.attach' || m.name === 'events.subscribe'

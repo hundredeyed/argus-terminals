@@ -1116,3 +1116,97 @@ test('waiting: a turn that ended unseen, a permission asked; seeing it ends the 
   assert.throws(() => second.snooze(id, undefined), { code: 'TERMINALS_AGENT_NOT_WAITING' })
   await assert.rejects(second.seen('nobody'), { code: 'TERMINALS_AGENT_NOT_FOUND' })
 })
+
+test('a question the agent asks in a form: it waits with it, a restart keeps it, and it is answered, skipped, cancelled or taken back', async () => {
+  const { root, agents } = setup()
+  const first = agents()
+  const { id } = await first.start({ kind: 'fake', cwd: root, mode: 'auto' })
+  const lastWords = async (all: Agents) => {
+    const { entries } = await all.get(id)
+    return entries.flatMap((entry) => (entry.kind === 'agent' ? [entry.text] : [])).at(-1)
+  }
+
+  await first.prompt(id, 'a question')
+  await until(async () => (await first.get(id)).agent.questions.length === 1, 'the question was asked')
+  const asked = (await first.get(id)).agent
+  const [question] = asked.questions
+  assert.ok(question)
+  assert.equal(question.message, 'Which environment?')
+  assert.equal(question.toolCallId, 'tq1')
+  assert.deepEqual(question.fields, ['question_0', 'question_0_custom'])
+  assert.deepEqual(Object.keys((question.schema as { properties: object }).properties), question.fields)
+  assert.equal(asked.waiting?.reason, 'question')
+  assert.equal(asked.busy, true, 'its turn is still on')
+  assert.throws(() => first.reply(id, '#nope', 'decline', undefined), { code: 'TERMINALS_QUESTION_NOT_FOUND' })
+  first.close()
+
+  // The server comes back: the question is read again from the agent's files, and answered then.
+  const second = agents()
+  await second.recover()
+  const back = (await second.get(id)).agent
+  assert.deepEqual(back.questions, asked.questions)
+  assert.equal(back.waiting?.reason, 'question')
+  const answered = second.reply(id, question.request, 'accept', { question_0: 'Staging', question_0_custom: 'soon' })
+  assert.deepEqual(answered.questions, [])
+  await until(async () => (await lastTurn(second, id)) === 'end_turn', 'the turn ended')
+  assert.equal(await lastWords(second), 'answered: accept {"question_0":"Staging","question_0_custom":"soon"}')
+  assert.throws(() => second.reply(id, question.request, 'decline', undefined), {
+    code: 'TERMINALS_QUESTION_NOT_FOUND',
+  })
+
+  // Skipped: the agent is told so and goes on.
+  await second.prompt(id, 'another question')
+  await until(async () => (await second.get(id)).agent.questions.length === 1, 'the second question was asked')
+  const [again] = (await second.get(id)).agent.questions
+  assert.ok(again)
+  second.reply(id, again.request, 'decline', undefined)
+  await until(async () => (await lastWords(second)) === 'answered: decline null', 'the agent was told')
+
+  // A turn cancelled while it asks: the question is answered cancel and is gone.
+  await until(async () => (await lastTurn(second, id)) === 'end_turn', 'the turn ended')
+  await second.prompt(id, 'a third question')
+  await until(async () => (await second.get(id)).agent.questions.length === 1, 'the third question was asked')
+  assert.deepEqual(second.cancel(id).questions, [])
+  await until(async () => (await lastTurn(second, id)) === 'cancelled', 'the turn was cancelled')
+
+  // Taken back by the agent itself: nobody is asked any more.
+  await second.prompt(id, 'a question withdrawn')
+  await until(async () => (await lastWords(second)) === 'took it back', 'the agent took it back')
+  await until(async () => (await lastTurn(second, id)) === 'end_turn', 'the turn ended')
+  const after = (await second.get(id)).agent
+  assert.deepEqual(after.questions, [])
+  assert.equal(after.waiting?.reason, 'unread')
+})
+
+test('a resumed agent asks under the ids of its run before: a permission and a question show again', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'fake', cwd: root })
+  await manager.prompt(id, 'permission please')
+  await until(async () => (await manager.get(id)).agent.pending.length === 1, 'the permission was asked')
+  const [first] = (await manager.get(id)).agent.pending
+  assert.ok(first)
+  manager.decide(id, first.request, 'allow')
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
+  await manager.prompt(id, 'die')
+  await until(async () => (await manager.get(id)).agent.state === 'finished', 'the agent ended')
+
+  // The new run counts its requests from the start again: the same id is another request.
+  await manager.resume(id)
+  await manager.prompt(id, 'permission please')
+  await until(async () => (await manager.get(id)).agent.pending.length === 1, 'the permission was asked again')
+  const [second] = (await manager.get(id)).agent.pending
+  assert.equal(second?.request, first.request)
+  manager.decide(id, first.request, 'allow')
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
+
+  await manager.prompt(id, 'a question')
+  await until(async () => (await manager.get(id)).agent.questions.length === 1, 'the question was asked')
+  // A server that comes back reads both runs from the files and still has the one question open.
+  manager.close()
+  const later = agents()
+  await later.recover()
+  const back = (await later.get(id)).agent
+  assert.equal(back.questions.length, 1)
+  assert.equal(back.pending.length, 0)
+})

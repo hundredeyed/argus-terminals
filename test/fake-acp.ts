@@ -1,6 +1,9 @@
 // A small ACP agent for the agents' tests: JSON-RPC 2.0, one message per line on stdin and stdout, no AI. Its sessions
 // are kept in files beside it (FAKE_ACP_DIR), so a new run can load one. What a prompt does depends on its words:
 //   permission  a tool call that asks for permission, then waits for the answer
+//   question    asks the person in a form (elicitation/create), as Claude's AskUserQuestion does, when the client
+//               offered forms in initialize ("no forms" otherwise), and says what came back; "question withdrawn"
+//               takes the question back at once ($/cancel_request) and says so
 //   subagent    starts an Explore subagent (an Agent call), whose call and words come with its parentToolUseId,
 //               between words of its own; "subagent slow" leaves it at work until session/cancel
 //   screenshot  a tool call that gives a picture (a 1x1 png), then "here it is"
@@ -92,6 +95,8 @@ const ask = (method: string, params: Json): Promise<Json> => {
 let cancel: ((steered: boolean) => void) | undefined
 // A turn is on: its request's id.
 let turn: unknown
+// The client said in initialize that it shows forms (clientCapabilities.elicitation.form).
+let forms = false
 // The system prompt the session was opened with (systemPrompt of session/new or session/load).
 let instructions = ''
 // The MCP servers over ACP the session was opened with ("type": "acp" in mcpServers).
@@ -106,6 +111,43 @@ const instructionsOf = (params: Json): string => {
 async function prompt(id: unknown, sessionId: string, text: string): Promise<void> {
   turn = id
   if (text.includes('die')) process.exit(1)
+  if (text.includes('question')) {
+    if (!forms) {
+      chunk(sessionId, 'no forms')
+      send({ id, result: { stopReason: 'end_turn' } })
+      return
+    }
+    const waiting = ask('elicitation/create', {
+      mode: 'form',
+      sessionId,
+      toolCallId: 'tq1',
+      message: 'Which environment?',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          question_0: {
+            type: 'string',
+            title: 'Target',
+            oneOf: [
+              { const: 'Staging', title: 'Staging', description: 'Safe.' },
+              { const: 'Production', title: 'Production' },
+            ],
+          },
+          question_0_custom: { type: 'string', title: 'Other' },
+        },
+      },
+    })
+    if (text.includes('withdrawn')) {
+      send({ method: '$/cancel_request', params: { requestId: nextId } })
+      chunk(sessionId, 'took it back')
+      send({ id, result: { stopReason: 'end_turn' } })
+      return
+    }
+    const answer = (await waiting).result as { action?: string; content?: Json } | undefined
+    chunk(sessionId, `answered: ${answer?.action ?? 'nothing'} ${JSON.stringify(answer?.content ?? null)}`)
+    send({ id, result: { stopReason: answer?.action === 'cancel' ? 'cancelled' : 'end_turn' } })
+    return
+  }
   if (text.includes('permission')) {
     update(sessionId, {
       sessionUpdate: 'tool_call',
@@ -285,6 +327,9 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   }
   switch (method) {
     case 'initialize':
+      forms =
+        ((params as { clientCapabilities?: { elicitation?: { form?: unknown } } }).clientCapabilities?.elicitation
+          ?.form ?? null) !== null
       send({
         id,
         result: {

@@ -231,6 +231,28 @@ const AgentView = Type.Object(
       }),
       { description: 'Permissions the agent asked for, unanswered.' },
     ),
+    questions: Type.Array(
+      Type.Object({
+        request: Type.String({ description: 'Answer it with agent.answer.' }),
+        toolCallId: Type.Optional(Type.String()),
+        message: Type.String({ description: 'What is asked: the one question itself, or a line above several.' }),
+        fields: Type.Array(Type.String(), {
+          description: "The names of the form's fields (the schema's properties) in the order the agent gave them.",
+        }),
+        schema: Type.Object(
+          {},
+          {
+            additionalProperties: true,
+            description:
+              'The form as the agent sent it: a JSON Schema object whose properties are the fields, each with an optional title and description. A string with oneOf [{const, title, description?}] is one choice; an array whose items have anyOf of the same is several choices; a plain string, number, integer or boolean is typed in. Nothing is required unless required names it.',
+          },
+        ),
+      }),
+      {
+        description:
+          "Questions the agent asked the person in a form, unanswered (ACP elicitation/create). Claude asks its AskUserQuestion this way: each question is a field question_<n> with the options to pick from (the question's text is the message when there is one question, the field's description when several), followed by question_<n>_custom for the person's own words. Codex asks the same way with the question's text as the field's title and a field <name>_note for the words. An MCP server's form comes the same way.",
+      },
+    ),
     entries: Type.Integer({ description: 'How many entries the conversation has.' }),
     seen: Type.Optional(
       Type.Integer({
@@ -243,7 +265,7 @@ const AgentView = Type.Object(
         {
           reason: Type.String({
             description:
-              'permission: it asked before a tool (pending); error: it failed (error); unread: its turn ended and the operator has not seen all it said. The most pressing one.',
+              'permission: it asked before a tool (pending); question: it asked the person in a form (questions); error: it failed (error); unread: its turn ended and the operator has not seen all it said. The most pressing one.',
           }),
           since: Type.String({ description: 'When it began to wait with this, ISO 8601.' }),
         },
@@ -626,6 +648,51 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     async (request, reply) => {
       try {
         return { agent: agents.decide(request.body.agent, request.body.request, request.body.option) }
+      } catch (err) {
+        return refuse(reply, err)
+      }
+    },
+  )
+
+  app.post(
+    '/agent.answer',
+    {
+      schema: {
+        description:
+          "Answer a question the agent asked in a form (questions in the agent). action accept sends content, the fields' values by their names in the form's schema (a choice is the const of the option picked, several choices an array of them; fields left out are unanswered); decline skips the question, and the agent goes on without an answer; cancel aborts the tool call that asked. The values are not checked against the form: the agent reads them.",
+        body: Type.Object(
+          {
+            agent: AgentId,
+            request: Type.String({ minLength: 1, maxLength: 200 }),
+            action: Type.Union([Type.Literal('accept'), Type.Literal('decline'), Type.Literal('cancel')]),
+            content: Type.Optional(
+              Type.Record(
+                Type.String({ maxLength: 200 }),
+                Type.Union([
+                  Type.String({ maxLength: 100_000 }),
+                  Type.Number(),
+                  Type.Boolean(),
+                  Type.Array(Type.String({ maxLength: 10_000 }), { maxItems: 100 }),
+                ]),
+                { maxProperties: 100 },
+              ),
+            ),
+          },
+          {
+            additionalProperties: false,
+            examples: [
+              { agent: 'a1b2c3d4', request: '#5', action: 'accept', content: { question_0: 'Staging' } },
+              { agent: 'a1b2c3d4', request: '#5', action: 'decline' },
+            ],
+          },
+        ),
+        response: { 200: Agent, ...errors },
+      },
+    },
+    async (request, reply) => {
+      try {
+        const { agent, request: asked, action, content } = request.body
+        return { agent: agents.reply(agent, asked, action, content) }
       } catch (err) {
         return refuse(reply, err)
       }
