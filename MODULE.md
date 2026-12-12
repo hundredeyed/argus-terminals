@@ -8,7 +8,7 @@ result; a terminal's screen and the stream of changes are WebSockets; and other 
 `call()`, `attach()` and `events()`.
 
 It also runs **agents that speak ACP** (the Agent Client Protocol: Claude Code through `claude-agent-acp`, Codex
-through `codex-acp`, and any other ACP agent) in herdr-core terminals, and gives their conversation as data instead of
+through `codex-acp`, Grok Build, which speaks it itself, and any other ACP agent) in herdr-core terminals, and gives their conversation as data instead of
 a screen: the answer as it is written, tool calls with their status and diffs, permissions to answer, the plan, the
 usage. `POST /api/terminals/agent.<verb>` and the `agent.events` WebSocket. Such an agent outlives the Argus server
 like any terminal, and nothing of its conversation is lost while the server is down.
@@ -664,7 +664,13 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
   run on the agent's machine through `/bin/sh`, with the extra environment. The default runs the adapters through
   `npx` (Node and npm needed on that machine): `claude` is `@agentclientprotocol/claude-agent-acp@0.112.0` (it uses
   the Claude Code login of the machine's user), `codex` is `@agentclientprotocol/codex-acp@2.14.0`
-  running `@openai/codex@0.177.3` (`CODEX_PATH`: the adapter's own codex is too old for the newest models). Name an installed
+  running `@openai/codex@0.177.3` (`CODEX_PATH`: the adapter's own codex is too old for the newest models). `grok` is Grok Build's own agent mode,
+  `grok agent stdio`: no adapter and no `npx`, so the `grok` command line must be installed on the agent's machine, on
+  the `PATH` its terminals have, and logged in there (`grok login`). Grok lists no modes, so a client has none to offer and a
+  kind's `mode` is not for it: how much it may do without asking is its own setting (`permission_mode` in
+  `~/.grok/config.toml`), or a kind of your own whose `argv` is `["grok", "agent", "--always-approve", "stdio"]`. Its
+  model and effort are session settings (`agent.option`: `model`, `reasoning_effort`). It takes MCP servers over HTTP
+  only, not over ACP, so a module that serves tools to agents (`agents`) does not reach it. Name an installed
   adapter instead to start faster, and add kinds for other ACP agents. A kind with `workspace` runs its agents
   inside that hvm workspace (a microVM of the agent's machine, which needs the `hvm` command line): the terminal and
   the agent's files stay on the machine, `hvm exec --stdin <workspace> -- <argv>` carries the adapter's stdin
@@ -681,7 +687,7 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
   `mode` the mode its agents are put in when `agent.start` names none (how much they may do without asking; a start
   whose agent cannot be put in it fails and the agent is ended; an agent resumed later is not put in it again):
   `agent.list` tells the three as `places`, `{ "claude": { "workspace": "clws-claude", "cwd": "/root/app", "mode": "auto" } }`. Setting `agents` replaces the whole default:
-  list every kind wanted, `claude` and `codex` included. The variables `REX_*`, `HERDR_*`,
+  list every kind wanted, `claude`, `codex` and `grok` included. The variables `REX_*`, `HERDR_*`,
   `CLAUDECODE` and `CLAUDE_CODE_ENTRYPOINT` are removed before the adapter starts: inherited, they make an agent act
   on the session of whoever started herdr-core.
 
