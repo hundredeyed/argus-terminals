@@ -805,6 +805,38 @@ test("MCP over ACP: a session opened while a module serves is told of Argus's se
   failing()
 })
 
+test('an agent that ends while its MCP request is served: the answer is dropped, and nothing is thrown', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  // A handler that answers when the test lets it, as a slow tool does.
+  let release: ((outcome: Record<string, unknown>) => void) | undefined
+  let asked = false
+  const stop = manager.serveMcp(
+    () =>
+      new Promise((resolve) => {
+        asked = true
+        release = resolve
+      }),
+  )
+  const { id } = await manager.start({ kind: 'tools', cwd: root })
+  await manager.prompt(id, 'mcp please')
+  await until(async () => asked, 'the request reached the handler')
+  // The agent goes away meanwhile: killed here; a herdr-core lost when a laptop sleeps does the same to every agent.
+  await manager.kill(id)
+  await until(async () => (await manager.get(id)).agent.state === 'finished', 'the agent ended')
+  // A rejection nobody takes stops the whole server (close-with-grace): there must be none.
+  const rejections: unknown[] = []
+  const onRejection = (reason: unknown) => {
+    rejections.push(reason)
+  }
+  process.on('unhandledRejection', onRejection)
+  release?.({ result: { content: [] } })
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  process.off('unhandledRejection', onRejection)
+  assert.deepEqual(rejections, [])
+  stop()
+})
+
 test('commands: the slash commands the agent announces, with their hints', async () => {
   const { root, agents } = setup()
   const manager = agents()

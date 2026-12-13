@@ -1271,13 +1271,22 @@ class Agent {
     else this.#refuse(id, -32601, `${method} is not supported by this client`)
   }
 
+  // Never rejects: it is not awaited, and a rejection nobody takes stops the server.
   async #serveMcp(id: string, handler: McpHandler, message: Json): Promise<void> {
+    let outcome: Json | undefined
     try {
-      const outcome = await handler({ agent: this.view(), message })
-      if (!this.#answered.has(this.#key(id))) this.answer(id, outcome)
+      outcome = await handler({ agent: this.view(), message })
     } catch (err) {
       this.#log.warn({ err, agent: this.id }, 'an MCP request of an agent failed')
-      if (!this.#answered.has(this.#key(id))) this.#refuse(id, -32603, 'the MCP request failed')
+    }
+    // While it was served the agent may have ended, or herdr-core gone away (a laptop that slept): there is then
+    // nobody to answer, and the agent's own client gives the request up.
+    try {
+      if (this.#answered.has(this.#key(id))) return
+      if (outcome === undefined) this.#refuse(id, -32603, 'the MCP request failed')
+      else this.answer(id, outcome)
+    } catch (err) {
+      this.#log.warn({ err, agent: this.id }, 'the answer to an MCP request could not be sent to its agent')
     }
   }
 
