@@ -622,7 +622,12 @@ the handler with the agent it came from (`agent`, from the connection itself) an
 the agent's answer (`{ result }` or `{ error }`); a handler that throws is logged as `an MCP request of an agent
 failed` and answered with the error `-32603`. One handler at a time (a second replaces the first); it returns the
 function that stops it. A request seen while the files are read again after a restart is refused, as any request
-then is. The agents module serves Argus's tools this way.
+then is. The agents module serves Argus's tools this way. An adapter that takes MCP servers over HTTP and not over
+ACP (`mcpCapabilities.http`: pi, Grok Build) is told of a server of that kind instead (0.2.21), when the handler has
+one to name: the handler's `http(agent)` resolves to `{ url, headers }` (or `undefined`), and the session is given
+`{ "type": "http", "name": "argus", "url": ..., "headers": [{ "name", "value" }] }`; its requests then go to that
+address, not through this module. Such an agent's `mcp` is true only on the server's own machine (no `on`, no
+workspace), from where the address is reached.
 
 ## Events
 
@@ -670,7 +675,14 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
   kind's `mode` is not for it: how much it may do without asking is its own setting (`permission_mode` in
   `~/.grok/config.toml`), or a kind of your own whose `argv` is `["grok", "agent", "--always-approve", "stdio"]`. Its
   model and effort are session settings (`agent.option`: `model`, `reasoning_effort`). It takes MCP servers over HTTP
-  only, not over ACP, so a module that serves tools to agents (`agents`) does not reach it. Name an installed
+  only, not over ACP: a module that serves tools to agents (`agents`) reaches it over HTTP, on the server's own
+  machine. `pi` (0.2.21) is the pi coding agent through the adapter `@geohar/pi-acp@0.5.0`: `pi` itself must be
+  installed on the agent's machine and logged in there (`/login` in pi: a ChatGPT, SuperGrok or other plan), with
+  pi's package `pi-mcp-adapter` (`pi install npm:pi-mcp-adapter`) for it to take MCP servers. Its model and
+  thinking level are session settings (`model`, such as `openai-codex/gpt-6.2-sol`, and `thought_level`); it lists
+  no modes and asks no permissions, so it runs what it decides to; it takes no system prompt from its client
+  (`instructions` of `agent.start` are not read: it reads `AGENTS.md` in its folder); and its first entry is a
+  banner of pi's own. Name an installed
   adapter instead to start faster, and add kinds for other ACP agents. A kind with `workspace` runs its agents
   inside that hvm workspace (a microVM of the agent's machine, which needs the `hvm` command line): the terminal and
   the agent's files stay on the machine, `hvm exec --stdin <workspace> -- <argv>` carries the adapter's stdin

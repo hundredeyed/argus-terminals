@@ -837,7 +837,7 @@ test('the routes: the kinds, and refusals in Fastify’s shape', async () => {
       app.inject({ method: 'POST', url: `/api/terminals/${method}`, headers: auth, payload })
     const list = await post('agent.list', {})
     assert.equal(list.statusCode, 200)
-    assert.deepEqual(list.json(), { agents: [], kinds: ['claude', 'codex', 'grok'], places: {} })
+    assert.deepEqual(list.json(), { agents: [], kinds: ['claude', 'codex', 'grok', 'pi'], places: {} })
     const missing = await post('agent.get', { agent: 'nobody' })
     assert.equal(missing.statusCode, 404)
     assert.deepEqual(missing.json(), {

@@ -111,6 +111,10 @@ export const settings = Type.Object(
           },
           // Grok Build speaks ACP itself: no adapter, the command line the machine's user installed and logged in.
           grok: { argv: ['grok', 'agent', 'stdio'] },
+          // pi (the pi coding agent) speaks ACP through an adapter; pi itself is what the machine's user installed
+          // and logged in (a ChatGPT, SuperGrok or other plan). It takes MCP servers over HTTP, through pi's package
+          // pi-mcp-adapter.
+          pi: { argv: ['npx', '-y', '@geohar/pi-acp@0.5.0'] },
         },
         description:
           'The kinds of agent agent.start can run: each an ACP adapter, its command line and extra environment, run on the machine the agent is on, or in an hvm workspace of that machine (workspace).',

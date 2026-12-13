@@ -329,8 +329,9 @@ export interface AgentView {
   files: boolean
   // The agent takes a prompt while its turn is on, into that turn (the _session/steering extension).
   steering: boolean
-  // The agent's adapter takes MCP servers over ACP (mcpCapabilities.acp): a module that serves tools to agents
-  // (serveMcp) reaches it, from a session opened while that module served.
+  // The agent's adapter takes MCP servers over ACP (mcpCapabilities.acp), or over HTTP while the agent runs on the
+  // server's own machine: a module that serves tools to agents (serveMcp) reaches it, from a session opened while
+  // that module served.
   mcp: boolean
   sessionId?: string
   title?: string
@@ -408,6 +409,9 @@ export interface McpCall {
 export interface McpHandler {
   (call: McpCall): Promise<Json>
   instructions?: (agent: AgentView) => Promise<string | undefined>
+  // For an agent whose adapter takes MCP servers over HTTP and not over ACP: where the same tools are served over
+  // HTTP for that agent, with the headers that say who it is; undefined: nowhere it can reach.
+  http?: (agent: AgentView) => Promise<{ url: string; headers: Record<string, string> } | undefined>
 }
 
 // The MCP server the agents are told of (MCP-over-ACP, `"type": "acp"`); its id is ours, one per connection.
@@ -428,6 +432,9 @@ class Agent {
   files = false
   steering = false
   mcp = false
+  // How the adapter takes MCP servers: over its own ACP connection, or only over HTTP.
+  #mcpAcp = false
+  #mcpHttp = false
   sessionId: string | undefined
   title: string | undefined
   mode: string | undefined
@@ -931,7 +938,7 @@ class Agent {
     if (resume === undefined) {
       await this.request('session/new', {
         cwd: this.cwd,
-        mcpServers: this.#mcpServers(),
+        mcpServers: await this.#mcpServers(),
         ...(systemPrompt !== undefined && { systemPrompt }),
       })
     } else {
@@ -939,7 +946,7 @@ class Agent {
       await this.request('session/load', {
         sessionId: resume,
         cwd: this.cwd,
-        mcpServers: this.#mcpServers(),
+        mcpServers: await this.#mcpServers(),
         ...(systemPrompt !== undefined && { systemPrompt }),
       })
     }
@@ -947,9 +954,17 @@ class Agent {
     this.#changed()
   }
 
-  // Argus's MCP server, when a module serves agents' tools and the adapter takes servers over ACP; else none.
-  #mcpServers(): Json[] {
-    return this.mcp && this.#serving() !== undefined ? [MCP_SERVER] : []
+  // Argus's MCP server, when a module serves agents' tools: over ACP for an adapter that takes servers so, else
+  // over HTTP for one that takes those and that the module can serve there; else none.
+  async #mcpServers(): Promise<Json[]> {
+    const serving = this.#serving()
+    if (serving === undefined) return []
+    if (this.#mcpAcp) return [MCP_SERVER]
+    if (!this.#mcpHttp || serving.http === undefined) return []
+    const at = await serving.http(this.view())
+    if (at === undefined) return []
+    const headers = Object.entries(at.headers).map(([name, value]) => ({ name, value }))
+    return [{ type: 'http', name: 'argus', url: at.url, headers }]
   }
 
   async prompt(words: string, images: PromptImage[] = [], files: PromptFile[] = []): Promise<void> {
@@ -1130,7 +1145,11 @@ class Agent {
         const prompts = isJson(capabilities.promptCapabilities) ? capabilities.promptCapabilities : {}
         this.images = prompts.image === true
         this.files = prompts.embeddedContext === true
-        this.mcp = isJson(capabilities.mcpCapabilities) && capabilities.mcpCapabilities.acp === true
+        const takes = isJson(capabilities.mcpCapabilities) ? capabilities.mcpCapabilities : {}
+        this.#mcpAcp = takes.acp === true
+        this.#mcpHttp = takes.http === true
+        // Over HTTP only an agent on the server's own machine reaches the server.
+        this.mcp = this.#mcpAcp || (this.#mcpHttp && this.on === undefined && this.workspace === undefined)
         const extensions = metaOf(result)
         this.steering = isJson(extensions.steering) && extensions.steering.supported === true
         // A new run of the agent: the prompts sent before it belong to the runs before, and a turn the last run left
