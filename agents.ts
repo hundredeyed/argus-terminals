@@ -311,6 +311,17 @@ export type Entry = { at?: string } & (
   | { kind: 'turn'; stopReason: string }
 )
 
+/** A prompt that waits for the turn that is on to end: its words, and how many pictures and files go with it. */
+export interface HeldPrompt {
+  text: string
+  images: number
+  files: number
+  at: string
+}
+
+// How many prompts may wait for one agent's turn to end.
+const HELD_MAX = 20
+
 /** An agent as the routes and the events describe it. */
 export interface AgentView {
   id: string
@@ -329,6 +340,9 @@ export interface AgentView {
   files: boolean
   // The agent takes a prompt while its turn is on, into that turn (the _session/steering extension).
   steering: boolean
+  // The prompts sent during a turn of an agent without steering, kept here till that turn ends; then each is sent as
+  // a turn of its own, the oldest first.
+  held: HeldPrompt[]
   // The agent's adapter takes MCP servers over ACP (mcpCapabilities.acp), or over HTTP while the agent runs on the
   // server's own machine: a module that serves tools to agents (serveMcp) reaches it, from a session opened while
   // that module served.
@@ -502,6 +516,9 @@ class Agent {
   #skipUntil: string | undefined
   // The prompts sent, in order, and how many are placed in the entries; turns ended.
   #prompts: Prompt[] = []
+  // The prompts that wait for the turn to end (see AgentView.held), with what is sent for each. Only in memory: a
+  // restart of the server forgets them.
+  #held: { blocks: Json[]; view: HeldPrompt }[] = []
   #placed = 0
   #turns = 0
   #replaying = false
@@ -639,6 +656,7 @@ class Agent {
       images: this.images,
       files: this.files,
       steering: this.steering,
+      held: this.#held.map((held) => held.view),
       mcp: this.mcp,
       ...(this.sessionId !== undefined && { sessionId: this.sessionId }),
       ...(this.title !== undefined && { title: this.title }),
@@ -838,6 +856,7 @@ class Agent {
   #finished(reason: string): void {
     this.state = 'finished'
     this.busy = false
+    this.#held = []
     this.pending.clear()
     this.questions.clear()
     for (const [id, waiter] of this.#waiters) {
@@ -974,8 +993,12 @@ class Agent {
       throw new AgentError(400, 'TERMINALS_AGENT_NO_IMAGES', `agent "${this.id}" takes no images`)
     if (files.length > 0 && !this.files)
       throw new AgentError(400, 'TERMINALS_AGENT_NO_FILES', `agent "${this.id}" takes no files`)
-    if (this.busy && !this.steering)
-      throw new AgentError(409, 'TERMINALS_AGENT_BUSY', `agent "${this.id}" is still on its turn`)
+    if (this.busy && !this.steering && this.#held.length >= HELD_MAX)
+      throw new AgentError(
+        409,
+        'TERMINALS_AGENT_BUSY',
+        `agent "${this.id}" is still on its turn, and ${HELD_MAX} prompts wait for its end already`,
+      )
     // The pictures and files first, then the words about them.
     const blocks: Json[] = images.map((image) => ({ type: 'image', mimeType: image.mimeType, data: image.data }))
     for (const file of files) {
@@ -983,8 +1006,23 @@ class Agent {
       blocks.push({ type: 'resource', resource: { uri: file.uri, mimeType: file.mimeType, ...contents } })
     }
     if (words !== '') blocks.push({ type: 'text', text: words })
-    if (this.busy) await this.#steer(this.sessionId, blocks)
-    else this.#send(this.sessionId, blocks)
+    if (!this.busy) this.#send(this.sessionId, blocks)
+    else if (this.steering) await this.#steer(this.sessionId, blocks)
+    else this.#hold(blocks, words, images.length, files.length)
+  }
+
+  // A prompt for an agent that takes none into its turn: kept till the turn ends (see #next).
+  #hold(blocks: Json[], words: string, images: number, files: number): void {
+    this.#held.push({ blocks, view: { text: words, images, files, at: new Date().toISOString() } })
+    this.#changed()
+  }
+
+  // The turn ended: the oldest prompt that waited for it starts the next one. A cancelled turn starts none (cancel
+  // dropped them: the operator stopped the agent, not one turn of several).
+  #next(): void {
+    if (this.busy || this.#replaying || this.sessionId === undefined) return
+    const held = this.#held.shift()
+    if (held !== undefined) this.#send(this.sessionId, held.blocks)
   }
 
   // A prompt of its own turn.
@@ -1033,6 +1071,7 @@ class Agent {
     this.pending.clear()
     for (const question of this.questions.values()) this.answer(question.request, { action: 'cancel' })
     this.questions.clear()
+    this.#held = []
     this.notify('session/cancel', { sessionId: this.sessionId })
     this.#changed()
     // The turn's end comes from out.jsonl like everything else: read it now, should a signal have been missed.
@@ -1203,6 +1242,7 @@ class Agent {
         this.busy = this.#prompts.length > this.#turns
         const stopReason = isJson(result) ? (text(result.stopReason) ?? 'end_turn') : 'error'
         this.#push({ kind: 'turn', stopReason })
+        this.#next()
         this.#changed()
         break
       }

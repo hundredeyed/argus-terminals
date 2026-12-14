@@ -216,15 +216,56 @@ test('an agent opens a session, answers a prompt and ends its turn, with events 
   assert.ok(events.some((e) => e.type === 'entry' && e.entry.kind === 'turn'))
 })
 
-test('a second prompt during a turn is refused by an agent that takes no steering', async () => {
+test('a prompt during a turn of an agent that takes no steering waits for its end, then is a turn of its own', async () => {
   const { root, agents } = setup()
   const manager = agents()
   const { id, steering } = await manager.start({ kind: 'plain', cwd: root })
   assert.equal(steering, false)
+  await manager.prompt(id, 'permission please')
+  await until(async () => (await manager.get(id)).agent.pending.length === 1, 'the permission was asked')
+  await manager.prompt(id, 'second')
+  await manager.prompt(id, 'third')
+  const during = await manager.get(id)
+  assert.deepEqual(
+    during.agent.held.map((held) => [held.text, held.images, held.files]),
+    [
+      ['second', 0, 0],
+      ['third', 0, 0],
+    ],
+  )
+  assert.ok(!during.entries.some((entry) => entry.kind === 'user' && entry.text === 'second'))
+  // The turn ends: each held prompt gets a turn, in the order they came.
+  manager.decide(id, '#901', 'allow')
+  await until(
+    async () => (await entriesOf(manager, id)).filter((entry) => entry.kind === 'turn').length === 3,
+    'the three turns ended',
+  )
+  assert.deepEqual((await entriesOf(manager, id)).slice(-6), [
+    { kind: 'user', text: 'second' },
+    { kind: 'agent', text: 'echo: second' },
+    { kind: 'turn', stopReason: 'end_turn' },
+    { kind: 'user', text: 'third' },
+    { kind: 'agent', text: 'echo: third' },
+    { kind: 'turn', stopReason: 'end_turn' },
+  ])
+  const after = await manager.get(id)
+  assert.deepEqual(after.agent.held, [])
+  assert.equal(after.agent.busy, false)
+})
+
+test('cancel drops the prompts that waited for the turn to end', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'plain', cwd: root })
   await manager.prompt(id, 'slow')
-  await assert.rejects(manager.prompt(id, 'again'), { code: 'TERMINALS_AGENT_BUSY' })
+  await manager.prompt(id, 'again')
+  assert.equal((await manager.get(id)).agent.held.length, 1)
   manager.cancel(id)
   await until(async () => (await lastTurn(manager, id)) === 'cancelled', 'the turn was cancelled')
+  const { agent, entries } = await manager.get(id)
+  assert.deepEqual(agent.held, [])
+  assert.equal(agent.busy, false)
+  assert.ok(!entries.some((entry) => entry.kind === 'user' && entry.text === 'again'))
 })
 
 test('a prompt during a turn goes into that turn of an agent that takes steering; its entry comes once taken', async () => {

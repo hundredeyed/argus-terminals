@@ -186,8 +186,20 @@ const AgentView = Type.Object(
     }),
     steering: Type.Boolean({
       description:
-        'The agent takes a prompt while its turn is on, into that turn (the _session/steering extension): agent.prompt is not refused while busy.',
+        'The agent takes a prompt while its turn is on, into that turn (the _session/steering extension). Without it a prompt sent during a turn waits for its end (held).',
     }),
+    held: Type.Array(
+      Type.Object({
+        text: Type.String(),
+        images: Type.Integer({ description: 'How many pictures go with it.' }),
+        files: Type.Integer({ description: 'How many files go with it.' }),
+        at: Type.String({ description: 'When it was sent to the server.' }),
+      }),
+      {
+        description:
+          'The prompts sent during a turn of an agent without steering: each starts a turn of its own once the one that is on ends, the oldest first. agent.cancel drops them, as the end of the agent does and a restart of the server.',
+      },
+    ),
     mcp: Type.Boolean({
       description:
         "The agent's adapter takes MCP servers over ACP (mcpCapabilities.acp): a module that serves tools to agents reaches it, from a session opened while that module served.",
@@ -297,6 +309,7 @@ const AgentView = Type.Object(
         images: true,
         files: true,
         steering: true,
+        held: [],
         mcp: true,
         sessionId: 'f5f1a932-8123-4a3b-9e32-b9703843d1c5',
         mode: 'default',
@@ -529,7 +542,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     {
       schema: {
         description:
-          "Send a prompt: words, pictures (images, for an agent whose images is true), files (embedded resources, for an agent whose files is true), or any of them together; answers at once, while the turn runs. The answer comes over agent.events, or agent.get, and the turn's end as an entry {kind:\"turn\"}. The entry of the prompt keeps the pictures' and files' type and size, not their contents; agent.image gives a picture. While a turn is on, an agent whose steering is true takes the prompt into that turn (it reads it between its steps, and the prompt's entry comes once it has), and the answer waits till the agent says it took it: 504 TERMINALS_AGENT_NOT_TAKEN when it says nothing in 15 s; the others refuse it (409).",
+          "Send a prompt: words, pictures (images, for an agent whose images is true), files (embedded resources, for an agent whose files is true), or any of them together; answers at once, while the turn runs. The answer comes over agent.events, or agent.get, and the turn's end as an entry {kind:\"turn\"}. The entry of the prompt keeps the pictures' and files' type and size, not their contents; agent.image gives a picture. While a turn is on, an agent whose steering is true takes the prompt into that turn (it reads it between its steps, and the prompt's entry comes once it has), and the answer waits till the agent says it took it: 504 TERMINALS_AGENT_NOT_TAKEN when it says nothing in 15 s. An agent without steering keeps the prompt (held of the agent) and starts a turn with it when the one that is on ends; its entry comes then. 409 TERMINALS_AGENT_BUSY only when 20 prompts wait already.",
         body: Type.Object(
           {
             agent: AgentId,
@@ -614,7 +627,8 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     '/agent.cancel',
     {
       schema: {
-        description: 'Stop the turn that is on (session/cancel); permissions still asked are answered cancelled.',
+        description:
+          'Stop the turn that is on (session/cancel); permissions still asked are answered cancelled, and the prompts that waited for its end (held) are dropped.',
         body: Type.Object({ agent: AgentId }, { additionalProperties: false, examples: [{ agent: 'a1b2c3d4' }] }),
         response: { 200: Agent, ...errors },
       },

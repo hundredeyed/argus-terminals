@@ -206,7 +206,7 @@ curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/
 
 ```json
 { "agent": { "id": "a1b2c3d4", "name": "reviewer", "kind": "claude", "cwd": "/home/me/app", "terminal": "t9",
-  "state": "live", "busy": false, "images": true, "files": true, "steering": true, "mcp": true,
+  "state": "live", "busy": false, "images": true, "files": true, "steering": true, "held": [], "mcp": true,
   "sessionId": "f5f1a932-8123-4a3b-9e32-b9703843d1c5", "mode": "default",
   "modes": [{ "id": "default", "name": "Default" }, { "id": "acceptEdits", "name": "Accept Edits" }],
   "options": [{ "id": "effort", "name": "Effort", "type": "select", "currentValue": "high",
@@ -215,8 +215,8 @@ curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/
 ```
 
 Send a prompt; the answer is at once, while the turn runs (`busy: true`). A second prompt during a turn is taken into
-that turn when the agent's `steering` is true (Claude's is), and refused with 409 `TERMINALS_AGENT_BUSY` otherwise
-(see below):
+that turn when the agent's `steering` is true (Claude's is), and waits for the turn's end otherwise (`held`, see
+below):
 
 ```sh
 curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/json' \
@@ -281,10 +281,15 @@ A prompt sent while a turn is on goes into that turn when the agent's `steering`
 `_session/steering` extension, as Claude Code takes what is typed while it works): the agent reads it between its
 steps, and the prompt's entry comes once it has taken it. Had the turn just ended, the prompt starts a turn of its own.
 Such a prompt is answered once the agent has said it took it (at once, as a rule); an agent that says nothing in 15 s
-has not taken it: 504 `TERMINALS_AGENT_NOT_TAKEN`, and the prompt is not sent again. An agent without steering refuses
-it with 409 `TERMINALS_AGENT_BUSY`.
+has not taken it: 504 `TERMINALS_AGENT_NOT_TAKEN`, and the prompt is not sent again.
 
-`agent.cancel` stops the turn (`stopReason` `cancelled`). `agent.mode` switches the mode. `options` in the agent are its
+An agent without steering (pi, Grok) takes nothing into its turn, so the server keeps such a prompt: it is
+listed in the agent's `held` (`{ "text", "images", "files", "at" }`, the oldest first) and answered at once, and when
+the turn ends the oldest held prompt starts a turn of its own; its entry comes then. `agent.cancel` drops the held
+prompts with the turn, the agent's end drops them, and so does a restart of the server: they are kept in memory only.
+At most 20 wait; one more is refused with 409 `TERMINALS_AGENT_BUSY`.
+
+`agent.cancel` stops the turn (`stopReason` `cancelled`) and drops the prompts held for its end. `agent.mode` switches the mode. `options` in the agent are its
 session settings as the agent gives them (ACP `configOptions`: model, effort, mode, ...), each `{id, name, category,
 type, currentValue, options}`; `agent.option` sets one (`{"agent":"a1b2c3d4","option":"effort","value":"high"}`),
 and `options` in `agent.start` sets them once the session is open. `commands` are the agent's slash commands as it
@@ -766,7 +771,7 @@ server and are gone only when herdr-core ends them.
   `TERMINALS_AGENT_NOT_FOUND`, `TERMINALS_PERMISSION_NOT_FOUND`, `TERMINALS_IMAGE_NOT_FOUND` (no such picture for
   `agent.image` or `agents.image()`); 400 `TERMINALS_AGENT_KIND` (no such kind),
   `TERMINALS_PERMISSION_OPTION`, `TERMINALS_AGENT_EMPTY` (a prompt with no words, pictures or files),
-  `TERMINALS_AGENT_NO_IMAGES`, `TERMINALS_AGENT_NO_FILES` (pictures or files for an agent that takes none); 409 `TERMINALS_AGENT_BUSY` (a turn is on), `TERMINALS_AGENT_ENDED` (its program
+  `TERMINALS_AGENT_NO_IMAGES`, `TERMINALS_AGENT_NO_FILES` (pictures or files for an agent that takes none); 409 `TERMINALS_AGENT_BUSY` (a turn is on and 20 prompts wait for its end already), `TERMINALS_AGENT_ENDED` (its program
   ended: `agent.resume`), `TERMINALS_AGENT_RUNNING`, `TERMINALS_AGENT_STARTING`, `TERMINALS_AGENT_NO_SESSION`; 502
   `TERMINALS_AGENT_FAILED` (the adapter did not start: its stderr is in `err.log` beside it) and
   `TERMINALS_AGENT_ERROR` (the agent refused a request); 504 `TERMINALS_AGENT_TIMEOUT` (no answer to `initialize`,
