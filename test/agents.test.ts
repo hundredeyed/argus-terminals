@@ -1375,3 +1375,39 @@ test('a conversation gets its topic after the first turn, kept over a restart; a
   await until(async () => (await lastTurn(plain, one.id)) === 'end_turn', 'the turn ended')
   assert.equal((await plain.get(one.id)).agent.topic, null)
 })
+
+test('what an agent wrote between turns stays before the next prompt, as it came, when the files are read again', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'fake', cwd: root })
+  await manager.prompt(id, 'unasked please')
+  await until(async () => (await entriesOf(manager, id)).at(-1)?.kind === 'agent', 'the agent wrote on its own')
+  await manager.prompt(id, 'next')
+  await until(
+    async () => (await entriesOf(manager, id)).filter((e) => e.kind === 'turn').length === 2,
+    'the turn ended',
+  )
+  const expected: Entry[] = [
+    { kind: 'user', text: 'unasked please' },
+    { kind: 'agent', text: 'echo: unasked please' },
+    { kind: 'turn', stopReason: 'end_turn' },
+    { kind: 'agent', text: 'on my own' },
+    { kind: 'user', text: 'next' },
+    { kind: 'agent', text: 'echo: next' },
+    { kind: 'turn', stopReason: 'end_turn' },
+  ]
+  assert.deepEqual(await entriesOf(manager, id), expected)
+  // A restart of the server reads the same conversation, in the same order.
+  const again = agents()
+  await again.recover()
+  assert.deepEqual(await entriesOf(again, id), expected)
+  again.close()
+  // A prompt of before 0.2.25 says only when it was sent: the order is then told by the times.
+  const sent = path.join(root, '.local', 'state', 'argus-agents', id, 'in.jsonl')
+  const before = fs.readFileSync(sent, 'utf8')
+  assert.match(before, /"after":\d+/)
+  fs.writeFileSync(sent, before.replaceAll(/,"after":\d+/g, ''))
+  const older = agents()
+  await older.recover()
+  assert.deepEqual(await entriesOf(older, id), expected)
+})

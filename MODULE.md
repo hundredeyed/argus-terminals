@@ -64,7 +64,10 @@ once per call and parse its output, or implement the socket protocol, the framin
   text, diffs, terminals) and `{kind:"turn", stopReason}`; a turn cut short by the agent's end is marked
   `interrupted` once the agent is resumed. Every entry also says when it began, `at` (ISO 8601, UTC, with
   milliseconds: `2026-11-30T17:42:20.123Z`): a prompt when it was sent, the others when the agent wrote their first
-  line; it does not move while the entry grows or its status changes, and it outlives a restart of the server. An
+  line; it does not move while the entry grows or its status changes, and it outlives a restart of the server. The
+  entries keep their order over a restart too (0.2.25): what an agent wrote between two turns (Claude Code compacts
+  its context when idle, and begins turns of its own) stays before the prompt sent after it, so an entry's index
+  names the same entry before and after. An
   entry written before version 0.2.9 has none (a prompt sent before it, and what an agent started before it wrote and
   the server reads again after a restart). A **permission** is a question the agent asks before a tool runs, with options (kinds `allow_once`,
   `allow_always`, `reject_once`, `reject_always`); it waits in `pending` until `agent.permission` answers it. A

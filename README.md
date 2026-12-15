@@ -1,7 +1,7 @@
 # argus-terminals
 
 The `terminals` module of [Argus](https://github.com/hundredeyed/argus), a tiny server for AI, built like vim. Version
-0.2.24; it works with Argus ^0.2.0.
+0.2.25; it works with Argus ^0.2.0.
 
 terminals that stay alive, from [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`). Every herdr-core method is a route, `POST /api/terminals/<method>`, whose body is the method's params and whose description and schemas are herdr-core's own; a terminal's screen (`GET /api/terminals/terminal.attach`) and the terminals' changes (`GET /api/terminals/events.subscribe`) are WebSockets. Other modules get the same as `app.modules.terminals` (`call`, `events`, `attach`), and `onCall` tells them of every answered call. The terminals live in herdr-core, so they outlive a restart of the Argus server.
 The terminals module needs herdr-core running (`hc server start`; it starts on first use of `hc`). It reaches the socket `hc` itself uses (`HC_SOCKET`, else `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`, else `~/.local/state/herdr-core/<session>/<session>.sock`, the session from `HC_SESSION` or `default`); its settings name another:

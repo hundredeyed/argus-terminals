@@ -296,6 +296,9 @@ interface Prompt {
   pictures: PromptImage[]
   // When it was sent, as it says itself (_meta.argus.at); none for one sent before that was kept.
   at?: string
+  // How many lines of out.jsonl had been handled when it was sent (_meta.argus.after); none for one sent before
+  // that was kept. It is what puts the prompt back in its place when the conversation is read from the files.
+  after?: number
 }
 
 /** One line of the conversation, as a client shows it. `at` is when it began (ISO 8601, UTC); none where that is
@@ -518,6 +521,7 @@ class Agent {
   #run = randomBytes(4).toString('hex')
   #seq = 0
   #read = 0 // bytes of out.jsonl handled
+  #lines = 0 // lines of out.jsonl handled
   // When the line being handled was written: the filter's stamp, or now for a line read as it comes without one.
   #at: string | undefined
   // The one reading of both files from the start; whoever asks while it runs waits for it.
@@ -816,7 +820,7 @@ class Agent {
       this.#replaying = false
     }
     // A prompt whose turn has brought nothing yet, and whether a turn is still on.
-    while (this.#placed < this.#prompts.length && this.#placed <= this.#turns) this.#place()
+    while (this.#placed < this.#prompts.length && this.#placed <= this.#turns) this.#place(true)
     this.busy = this.state !== 'finished' && this.#prompts.length > this.#turns
     // An agent of before the operator's reading was kept: all it said so far counts as seen.
     this.seen ??= this.entries.length
@@ -869,6 +873,7 @@ class Agent {
         )
       this.#read = next
       for (const line of lines) {
+        this.#lines += 1
         const message = parse(line)
         if (message === undefined) continue
         this.#at = text(message[STAMP]) ?? (this.#replaying ? undefined : new Date().toISOString())
@@ -1105,7 +1110,11 @@ class Agent {
   #send(sessionId: string, blocks: Json[]): void {
     this.busy = true
     // When it was sent goes with it (ACP's _meta), so in.jsonl says it after a restart.
-    const params = { sessionId, prompt: blocks, _meta: { argus: { at: new Date().toISOString() } } }
+    const params = {
+      sessionId,
+      prompt: blocks,
+      _meta: { argus: { at: new Date().toISOString(), after: this.#lines } },
+    }
     this.#prompts.push(promptOf(params))
     this.#place()
     // The answer (its stopReason) ends the turn in #handle; nobody waits on it here.
@@ -1197,13 +1206,27 @@ class Agent {
     this.#changed()
   }
 
-  // A sent prompt goes into the entries before the first thing its turn brings, or before its end.
-  #place(): void {
+  // A sent prompt goes into the entries before the first thing its turn brings, or before its end (`sure`: its turn
+  // has ended, or the files are read to their end). Read from the files, every prompt is known from the start, but
+  // an agent also writes between turns (Claude Code compacts its context when idle, and begins turns of its own on
+  // a task's notification or another session's message): what it wrote before a prompt was sent stays before it,
+  // as it was while it came. Before 0.2.25 the prompt was put first, the entries after a restart stood in another
+  // order than before it, and whoever counts them (the journal) took one for another.
+  #place(sure = false): void {
     if (this.#placed > this.#turns) return
     const prompt = this.#prompts[this.#placed]
     if (prompt === undefined) return
+    if (!sure && this.#replaying && this.#sentLater(prompt)) return
     this.#placed += 1
     this.#pushPrompt(prompt)
+  }
+
+  // Whether a prompt was sent after the line being handled was written: by the count of lines it was sent after,
+  // else, for a prompt of before that was kept, by the two times (the server's clock and the agent machine's).
+  #sentLater(prompt: Prompt): boolean {
+    if (prompt.after !== undefined) return this.#lines <= prompt.after
+    if (prompt.at === undefined || this.#at === undefined) return false
+    return Date.parse(this.#at) < Date.parse(prompt.at)
   }
 
   // A prompt's entry; its pictures are kept for agent.image under the entry's index, as a tool call's are, before
@@ -1316,7 +1339,7 @@ class Agent {
         break
       }
       case 'session/prompt': {
-        this.#place()
+        this.#place(true)
         this.#turns += 1
         this.busy = this.#prompts.length > this.#turns
         const stopReason = isJson(result) ? (text(result.stopReason) ?? 'end_turn') : 'error'
@@ -1612,7 +1635,9 @@ function promptOf(params: unknown): Prompt {
   const blocks = isJson(params) && Array.isArray(params.prompt) ? params.prompt.filter(isJson) : []
   const argus = metaOf(params).argus
   const sent = isJson(argus) ? text(argus.at) : undefined
+  const after = isJson(argus) && typeof argus.after === 'number' ? argus.after : undefined
   return {
+    ...(after !== undefined && { after }),
     text: blocks
       .filter((block) => block.type !== 'image' && block.type !== 'resource')
       .map((block) => chunkText(block))

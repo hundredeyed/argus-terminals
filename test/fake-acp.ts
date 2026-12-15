@@ -14,6 +14,7 @@
 //   mcp         calls the tool echo of the client's MCP server over ACP (mcp/message) and says what came back, or
 //               "no mcp" when the session was opened without one
 // With FAKE_ACP_MCP=1 it takes MCP servers over ACP (mcpCapabilities.acp).
+//   unasked     answers as otherwise, and a moment after the turn's end says "on my own", with no prompt
 //   otherwise   answers "echo: <prompt>" in two pieces, an image in the prompt written as [<its mimeType>] and a file
 //               as [<its uri>: <its text, or its bytes' count>]
 // With FAKE_ACP_PLAIN=1 it takes neither pictures nor files (no promptCapabilities).
@@ -314,6 +315,12 @@ async function prompt(id: unknown, sessionId: string, text: string): Promise<voi
   update(sessionId, { sessionUpdate: 'usage_update', used: 10, size: 1000 })
   remember(sessionId, { prompt: text, reply: `echo: ${text}` })
   send({ id, result: { stopReason: 'end_turn' } })
+  // Words of its own after the turn, with no prompt: as Claude Code writes when it begins a turn by itself.
+  if (text.includes('unasked')) {
+    setTimeout(() => {
+      chunk(sessionId, 'on my own')
+    }, 100)
+  }
 }
 
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
