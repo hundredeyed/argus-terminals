@@ -20,6 +20,7 @@ import { answerOf, methodsOf } from './openrpc.ts'
 import type { Method } from './openrpc.ts'
 import { attachRoute, attachStream, eventsRoute, eventStream } from './streams.ts'
 import type { Attachment, AttachParams, EventFilter, EventStream } from './streams.ts'
+import { openrouterTopics } from './topics.ts'
 
 export type { Attachment, AttachParams, EventFilter, EventStream }
 /** @public (knip: what a module that needs terminals catches from its calls: `err.kind`, `err.message`) */
@@ -120,6 +121,30 @@ export const settings = Type.Object(
           'The kinds of agent agent.start can run: each an ACP adapter, its command line and extra environment, run on the machine the agent is on, or in an hvm workspace of that machine (workspace).',
       },
     ),
+    openrouterApiKey: Type.String({
+      default: '',
+      maxLength: 500,
+      description:
+        "An OpenRouter API key, for the topics of the agents' conversations (`topic` of an agent): with it, the first prompt of a conversation and the start of its answer, and later its last prompts, are sent to topicModel. Empty: no topic is made, and nothing of a conversation leaves the server. No environment variable is read for it.",
+    }),
+    topicModel: Type.String({
+      default: 'deepseek/deepseek-v4.1-flash',
+      minLength: 1,
+      maxLength: 200,
+      description: 'The chat model of OpenRouter that names the conversations: a small, cheap one is enough.',
+      examples: ['deepseek/deepseek-v4.1-flash'],
+    }),
+    zeroDataRetention: Type.Boolean({
+      default: true,
+      description:
+        'Ask OpenRouter for providers that keep no data and train on none (provider.zdr, data_collection deny). A model no such provider serves then gives no topic.',
+    }),
+    openrouterUrl: Type.String({
+      default: 'https://openrouter.ai/api/v1',
+      minLength: 1,
+      maxLength: 500,
+      description: "OpenRouter's API; another address only for a test.",
+    }),
   },
   { additionalProperties: false },
 )
@@ -180,7 +205,10 @@ declare module 'argus' {
 
 // Where hc itself would find the socket (crates/herdr-core/src/paths.rs and platform/unix.rs). A socket named in
 // herdr-core's own config.toml is not read here: name it in the settings.
-export function socketPath(given: Omit<TerminalsSettings, 'agents'>, env: NodeJS.ProcessEnv = process.env): string {
+export function socketPath(
+  given: Partial<Pick<TerminalsSettings, 'socket' | 'session' | 'reconnectMs'>>,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
   if (given.socket !== undefined) return given.socket
   const named = set(env.HC_SOCKET)
   if (named !== undefined) return named
@@ -310,7 +338,16 @@ const terminals: ArgusModule<TerminalsApi, TerminalsSettings> = async (app, conf
       } else app.log.warn({ socket, reason: detail }, 'herdr-core lost; reconnecting')
     },
   })
-  const agents = new Agents(hcHost(hc), config.agents, app.log)
+  const topics =
+    config.openrouterApiKey === ''
+      ? undefined
+      : openrouterTopics({
+          key: config.openrouterApiKey,
+          model: config.topicModel,
+          url: config.openrouterUrl,
+          zdr: config.zeroDataRetention,
+        })
+  const agents = new Agents(hcHost(hc), config.agents, app.log, topics)
   app.addHook('onClose', async () => {
     agents.close()
     hc.close()

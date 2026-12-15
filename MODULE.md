@@ -206,7 +206,8 @@ curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/
 
 ```json
 { "agent": { "id": "a1b2c3d4", "name": "reviewer", "kind": "claude", "cwd": "/home/me/app", "terminal": "t9",
-  "state": "live", "busy": false, "images": true, "files": true, "steering": true, "held": [], "mcp": true,
+  "state": "live", "busy": false, "images": true, "files": true, "steering": true, "held": [], "topic": null,
+  "doing": null, "mcp": true,
   "sessionId": "f5f1a932-8123-4a3b-9e32-b9703843d1c5", "mode": "default",
   "modes": [{ "id": "default", "name": "Default" }, { "id": "acceptEdits", "name": "Accept Edits" }],
   "options": [{ "id": "effort", "name": "Effort", "type": "select", "currentValue": "high",
@@ -288,6 +289,20 @@ listed in the agent's `held` (`{ "text", "images", "files", "at" }`, the oldest 
 the turn ends the oldest held prompt starts a turn of its own; its entry comes then. `agent.cancel` drops the held
 prompts with the turn, the agent's end drops them, and so does a restart of the server: they are kept in memory only.
 At most 20 wait; one more is refused with 409 `TERMINALS_AGENT_BUSY`.
+
+`doing` of an agent (0.2.24) says what it does while a turn is on: the title of the tool call it began last and has
+not ended (`"Run swift test"`, its first line, at most 120 characters), else `"thinking"` or `"writing"`, as its last
+words were a thought or its answer. It is `null` between turns. A change of it comes as the agent's event, like
+any change of the view. No model is asked for it.
+
+`topic` of an agent (0.2.24) is what its conversation is about, in 3 to 6 words and in the conversation's own
+language: `"Перенос записи в больницу"`. A small model makes it, through OpenRouter, and only when the settings
+have `openrouterApiKey`; else it is `null` for every agent. It is made at the end of the agent's first turn, from
+the first prompt and the start of the answer, and made again at a turn's end only once five more prompts were
+sent and an hour has passed since, from the last six prompts and the topic there is (the model keeps it or gives
+another). An agent nobody writes to is never asked about again. A model that fails gives no topic, is tried again
+no sooner than five minutes later, and stops nothing. `agent.start` with `"topic": false` starts an agent that
+never gets one, and of whose conversation nothing is sent (a module's own agent, which nobody reads).
 
 `agent.cancel` stops the turn (`stopReason` `cancelled`) and drops the prompts held for its end. `agent.mode` switches the mode. `options` in the agent are its
 session settings as the agent gives them (ACP `configOptions`: model, effort, mode, ...), each `{id, name, category,
@@ -670,6 +685,15 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
   as one kept apart for tests. It is not used when `socket` or `HC_SOCKET` is set.
 - `reconnectMs`: how long to wait between tries to reach herdr-core while it is not there. Lower it if the routes
   should come back sooner after herdr-core starts.
+- `openrouterApiKey`: an [OpenRouter](https://openrouter.ai) API key, for the `topic` of the agents' conversations.
+  Empty (the default): no topic is made and nothing of a conversation leaves the server. No environment variable
+  is read for it. With it, parts of every agent's conversation go to OpenRouter (see Security).
+- `topicModel`: the chat model that names the conversations, `deepseek/deepseek-v4.1-flash` unless set: a small,
+  cheap one is enough (a topic costs a few hundred tokens).
+- `zeroDataRetention`: `true` unless set: OpenRouter is asked for providers that keep no data and train on none
+  (`provider.zdr`, `data_collection: deny`). A model no such provider serves then gives no topic; the log says so
+  (`an agent's topic could not be made`).
+- `openrouterUrl`: OpenRouter's API, `https://openrouter.ai/api/v1`; another address only for a test.
 - `agents`: the kinds `agent.start` can run, each `{ "argv": [...], "env": {...} }`: an ACP adapter's command line,
   run on the agent's machine through `/bin/sh`, with the extra environment. The default runs the adapters through
   `npx` (Node and npm needed on that machine): `claude` is `@agentclientprotocol/claude-agent-acp@0.112.0` (it uses
@@ -727,8 +751,8 @@ picture shown again is one file) and the line keeps only its type, size and file
 file there is none, and the entries have their time only until the server restarts). A prompt carries when it was
 sent in its `_meta.argus.at`, in `in.jsonl`. They grow with the
 conversation; `agent.rm` deletes the folder of the agent it forgets (only a folder of that
-shape, `argus-agents/a` and eight hex digits). What the operator has seen and put off is kept as labels of the
-agent's terminal (`argus.seen`, `argus.snooze`), beside its name. The module itself keeps nothing else. It reads `herdr-core.openrpc.json`
+shape, `argus-agents/a` and eight hex digits). What the operator has seen and put off, and the conversation's
+topic, are kept as labels of the agent's terminal (`argus.seen`, `argus.snooze`, `argus.topic`), beside its name. The module itself keeps nothing else. It reads `herdr-core.openrpc.json`
 (herdr-core 0.1.21's API, shipped beside its code) when herdr-core is not there at start. The terminals, their
 screens and history, docs and machines are herdr-core's, kept by that daemon; they outlive a restart of the Argus
 server and are gone only when herdr-core ends them.
@@ -807,6 +831,14 @@ Give the token only to whom you would give that user's shell. Do not make the Ar
 while this module is enabled, and disable the module (`"terminals": { "enabled": false }`) where nobody needs it.
 `in.jsonl` beside each ACP agent keeps every prompt in full, pictures and files included (in base64), on the agent's
 machine, and the module never deletes it.
+
+With `openrouterApiKey` set, the module sends parts of the agents' conversations to OpenRouter, which passes them to
+a provider of `topicModel`: the first prompt of each conversation (its first 600 characters) with the first 600
+characters of the agent's answer, and later, at most once an hour for a conversation that goes on, its last six
+prompts (600 characters each) with the topic so far. That is every agent of this server, whatever it works on,
+agents in hvm workspaces and on other machines included; only one started with `"topic": false` is left out.
+Pictures and files of a prompt are not sent, nor tool calls. `zeroDataRetention` narrows the providers to those
+that say they keep nothing; it is their word. The key is sent in one header and is in no log, error or answer.
 
 A browser passes the token in the `Sec-WebSocket-Protocol` header, which the server never echoes back. The module
 logs the socket's path and why a connection failed, never what goes through it.

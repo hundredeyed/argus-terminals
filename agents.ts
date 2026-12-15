@@ -9,6 +9,8 @@ import { createHash, randomBytes } from 'node:crypto'
 
 import { OUT_FILTER, STAMP } from './out-filter.ts'
 import type { Attachment } from './streams.ts'
+import { TOPIC_OFF, topicAsk, topicDue, topicLabel, topicOf } from './topics.ts'
+import type { Topic, TopicMaker } from './topics.ts'
 
 type Json = Record<string, unknown>
 
@@ -114,6 +116,13 @@ const LABEL_CWD = 'argus.cwd'
 // How many entries of the conversation the operator has seen, and what was put off: `<until, ms, or 0>:<what>`.
 const LABEL_SEEN = 'argus.seen'
 const LABEL_SNOOZE = 'argus.snooze'
+// The topic of the conversation (see topics.ts): `<at, ms>:<prompts>:<text>`, or `off` for an agent that gets none.
+const LABEL_TOPIC = 'argus.topic'
+// A topic that could not be made is not asked for again sooner than this.
+const TOPIC_RETRY_MS = 5 * 60_000
+// How far back in a turn the tool call in progress is looked for, and how much of its title is said.
+const DOING_ENTRIES = 200
+const DOING_CHARS = 120
 
 /** What an agent waits for a person with, the most pressing first. */
 type WaitingReason = 'permission' | 'question' | 'error' | 'unread'
@@ -200,6 +209,8 @@ const labelsOf = (agent: {
   workspace: string | undefined
   seen?: number | undefined
   snooze?: { key: string; until?: number } | undefined
+  topic?: Topic | undefined
+  topics?: boolean
 }): Record<string, string> => ({
   [LABEL_ID]: agent.id,
   [LABEL_KIND]: agent.kind,
@@ -208,6 +219,9 @@ const labelsOf = (agent: {
   ...(agent.workspace !== undefined && { [LABEL_WORKSPACE]: agent.workspace, [LABEL_CWD]: agent.cwd }),
   ...(agent.seen !== undefined && { [LABEL_SEEN]: String(agent.seen) }),
   ...(agent.snooze !== undefined && { [LABEL_SNOOZE]: snoozeLabel(agent.snooze) }),
+  ...(agent.topics === false
+    ? { [LABEL_TOPIC]: TOPIC_OFF }
+    : agent.topic !== undefined && { [LABEL_TOPIC]: topicLabel(agent.topic) }),
 })
 
 // Variables a terminal may inherit that make an agent act on someone else's session (a Rex pane, a herdr pane, the
@@ -343,6 +357,12 @@ export interface AgentView {
   // The prompts sent during a turn of an agent without steering, kept here till that turn ends; then each is sent as
   // a turn of its own, the oldest first.
   held: HeldPrompt[]
+  // What the conversation is about, in a few words a small model made (see topics.ts); null while there is none:
+  // no key for the model, nothing said yet, or an agent that gets none.
+  topic: string | null
+  // What the agent does right now: the title of the tool call in progress, else `thinking` or `writing`; null
+  // between turns.
+  doing: string | null
   // The agent's adapter takes MCP servers over ACP (mcpCapabilities.acp), or over HTTP while the agent runs on the
   // server's own machine: a module that serves tools to agents (serveMcp) reaches it, from a session opened while
   // that module served.
@@ -451,6 +471,11 @@ class Agent {
   #mcpHttp = false
   sessionId: string | undefined
   title: string | undefined
+  // The topic of the conversation, and whether one is made for this agent at all.
+  topic: Topic | undefined
+  readonly topics: boolean
+  // What `doing` was when the listeners were last told of the agent.
+  #doingSaid: string | null = null
   mode: string | undefined
   modes: AgentView['modes'] = []
   options: unknown[] = []
@@ -538,6 +563,8 @@ class Agent {
       workspace?: string | undefined
       seen?: number | undefined
       snooze?: { key: string; until?: number } | undefined
+      topic?: Topic | undefined
+      topics?: boolean
     },
     // The handler a module registered with serveMcp, if any, when a session opens or a request comes.
     mcp: () => McpHandler | undefined = () => undefined,
@@ -557,6 +584,8 @@ class Agent {
     this.state = init.state
     this.seen = init.seen
     this.snooze = init.snooze
+    this.topic = init.topic
+    this.topics = init.topics ?? true
     this.#wakeLater()
   }
 
@@ -657,6 +686,8 @@ class Agent {
       files: this.files,
       steering: this.steering,
       held: this.#held.map((held) => held.view),
+      topic: this.topic?.text ?? null,
+      doing: this.#doing(),
       mcp: this.mcp,
       ...(this.sessionId !== undefined && { sessionId: this.sessionId }),
       ...(this.title !== undefined && { title: this.title }),
@@ -682,6 +713,50 @@ class Agent {
     this.#changed()
   }
 
+  /** The conversation has a topic, or a new one. */
+  named(topic: Topic): void {
+    this.topic = topic
+    this.#changed()
+  }
+
+  // What a topic is made from: the prompts the agent itself was sent, in order, and the first words it said. What
+  // was pressed on a form a client drew (an a2ui-action block) is no words of a person, and is left out.
+  spoken(): { prompts: string[]; answer: string | undefined } {
+    const prompts: string[] = []
+    let answer: string | undefined
+    for (const entry of this.entries) {
+      if (entry.kind === 'user' && entry.text.trim() !== '' && !entry.text.trimStart().startsWith('```a2ui-action'))
+        prompts.push(entry.text)
+      else if (entry.kind === 'agent' && entry.parent === undefined) answer ??= entry.text
+    }
+    return { prompts, answer }
+  }
+
+  // What the agent does in the turn that is on: the tool call it began last and has not ended, else what its last
+  // words were (a thought, or its answer). Calls a turn before left open do not count: the look stops at the turn's
+  // start.
+  #doing(): string | null {
+    if (!this.busy) return null
+    let last: Entry | undefined
+    for (let at = this.entries.length - 1, seen = 0; at >= 0 && seen < DOING_ENTRIES; at--, seen++) {
+      const entry = this.entries[at]
+      if (entry === undefined || entry.kind === 'turn' || entry.kind === 'user') break
+      last ??= entry
+      if (entry.kind === 'tool' && entry.status !== 'completed' && entry.status !== 'failed') {
+        const [line = ''] = entry.title.split('\n')
+        const title = line.trim()
+        if (title !== '') return title.length > DOING_CHARS ? `${title.slice(0, DOING_CHARS - 1)}…` : title
+      }
+    }
+    return last?.kind === 'agent' ? 'writing' : 'thinking'
+  }
+
+  // Tells the listeners when what the agent does has changed: its view carries it.
+  #moved(): void {
+    if (this.#replaying) return
+    if (this.#doing() !== this.#doingSaid) this.#changed()
+  }
+
   // The Agent calls of the turn that is on, not done yet; none between turns (a cancelled turn leaves calls open).
   #subagents(): Subagent[] {
     if (!this.busy) return []
@@ -694,6 +769,7 @@ class Agent {
 
   #changed(): void {
     this.updated = Date.now()
+    this.#doingSaid = this.#doing()
     if (!this.#replaying) this.#emit({ type: 'agent', agent: this.view() })
   }
 
@@ -1157,7 +1233,10 @@ class Agent {
     if (id !== undefined && method === undefined) this.#response(id, message)
     else if (id !== undefined && method !== undefined) this.#asked(id, method, message.params)
     else if (method === 'session/update' && isJson(message.params)) {
-      if (this.#skipUntil === undefined && isJson(message.params.update)) this.#update(message.params.update)
+      if (this.#skipUntil === undefined && isJson(message.params.update)) {
+        this.#update(message.params.update)
+        this.#moved()
+      }
     } else if (method === '$/cancel_request' && isJson(message.params))
       this.#withdrawn(idOf({ id: message.params.requestId }))
   }
@@ -1625,6 +1704,8 @@ export interface StartParams {
   instructions?: string
   // Session settings to set once it is open (ACP configOptions by id: model, effort, ...).
   options?: Record<string, string | boolean>
+  // false: no topic is made for its conversation (an agent of the server's own, which nobody reads).
+  topic?: boolean
 }
 
 /** The agents of this server: started here, or found again in herdr-core by their labels. */
@@ -1634,11 +1715,17 @@ export class Agents {
   readonly #log: Logger
   readonly #agents = new Map<string, Agent>()
   readonly #listeners = new Set<(event: AgentEvent) => void>()
+  // Makes the topics of the conversations; none without a key for its model.
+  readonly #topics: TopicMaker | undefined
+  // The agents whose topic is being made, and when one last could not be.
+  readonly #naming = new Set<string>()
+  readonly #unnamed = new Map<string, number>()
 
-  constructor(host: AgentHost, adapters: Record<string, Adapter>, log: Logger) {
+  constructor(host: AgentHost, adapters: Record<string, Adapter>, log: Logger, topics?: TopicMaker) {
     this.#host = host
     this.#adapters = adapters
     this.#log = log
+    this.#topics = topics
   }
 
   kinds(): string[] {
@@ -1673,6 +1760,41 @@ export class Agents {
         this.#log.warn({ err }, 'a listener of agent events failed')
       }
     }
+    // A turn's end is the one moment a conversation is named, or named again.
+    if (event.type === 'entry' && event.entry.kind === 'turn') this.#name(event.agent)
+  }
+
+  // Makes the agent's topic when one is due (topicDue): after its first turn, then after enough new prompts and
+  // time. Not waited for by anybody; the listeners hear of the topic when it is there.
+  #name(id: string): void {
+    const make = this.#topics
+    const agent = this.#agents.get(id)
+    if (make === undefined || agent === undefined || !agent.topics || this.#naming.has(id)) return
+    const now = Date.now()
+    if (now - (this.#unnamed.get(id) ?? 0) < TOPIC_RETRY_MS) return
+    const { prompts, answer } = agent.spoken()
+    if (!topicDue(agent.topic, prompts.length, now)) return
+    this.#naming.add(id)
+    make(topicAsk(agent.topic, prompts, answer))
+      .then((said) => {
+        if (this.#agents.get(id) !== agent) return
+        // Nothing usable said: the topic there is stays, and is looked at again after as many new prompts.
+        const named = said ?? agent.topic?.text
+        if (named === undefined) {
+          this.#unnamed.set(id, now)
+          return
+        }
+        this.#unnamed.delete(id)
+        agent.named({ text: named, at: now, prompts: prompts.length })
+        this.#keep(agent)
+      })
+      .catch((err: unknown) => {
+        this.#unnamed.set(id, now)
+        this.#log.warn({ err, agent: id }, "an agent's topic could not be made")
+      })
+      .finally(() => {
+        this.#naming.delete(id)
+      })
   }
 
   // The handler of the MCP requests agents send over ACP, registered by the module that serves their tools.
@@ -1720,6 +1842,8 @@ export class Agents {
         workspace: labels[LABEL_WORKSPACE],
         seen: seenOf(labels[LABEL_SEEN]),
         snooze: snoozeOf(labels[LABEL_SNOOZE]),
+        topic: topicOf(labels[LABEL_TOPIC]),
+        topics: labels[LABEL_TOPIC] !== TOPIC_OFF,
       })
       if (agent.state === 'live') live.push(agent)
     }
@@ -1825,7 +1949,15 @@ export class Agents {
       env: run.env,
       ...(params.on !== undefined && { on: params.on }),
       name: terminalName(name, id),
-      labels: labelsOf({ id, kind: params.kind, dir, name, cwd: params.cwd, workspace }),
+      labels: labelsOf({
+        id,
+        kind: params.kind,
+        dir,
+        name,
+        cwd: params.cwd,
+        workspace,
+        topics: params.topic !== false,
+      }),
     })
     const agent = this.#make({
       id,
@@ -1836,6 +1968,7 @@ export class Agents {
       terminal,
       state: 'starting',
       workspace,
+      topics: params.topic !== false,
     }).fresh()
     const systemPrompt =
       params.instructions === undefined
@@ -1944,6 +2077,8 @@ export class Agents {
       workspace: old.workspace,
       seen: old.seen,
       snooze: old.snooze,
+      topic: old.topic,
+      topics: old.topics,
     })
     try {
       await agent.load()
@@ -1968,13 +2103,14 @@ export class Agents {
     return agent.view()
   }
 
-  // The operator's reading and snooze, kept on the agent's terminal so a restart finds them. Not waited for: a
-  // label that could not be set costs only that, after a restart.
+  // The operator's reading and snooze and the conversation's topic, kept on the agent's terminal so a restart finds
+  // them. Not waited for: a label that could not be set costs only that, after a restart.
   #keep(agent: Agent): void {
     this.#host
       .label(agent.terminal, {
         ...(agent.seen !== undefined && { [LABEL_SEEN]: String(agent.seen) }),
         [LABEL_SNOOZE]: agent.snooze === undefined ? '' : snoozeLabel(agent.snooze),
+        ...(agent.topic !== undefined && { [LABEL_TOPIC]: topicLabel(agent.topic) }),
       })
       .catch((err: unknown) => {
         this.#log.warn({ err, agent: agent.id }, "an agent's seen mark could not be kept")
@@ -2059,6 +2195,7 @@ export class Agents {
     if (AGENT_DIR.test(agent.dir)) await this.#host.forget(agent.dir, agent.on)
     else this.#log.warn({ agent: id, dir: agent.dir }, 'an agent folder of an unknown shape kept')
     this.#agents.delete(id)
+    this.#unnamed.delete(id)
     this.#emit({ type: 'removed', agent: id })
   }
 

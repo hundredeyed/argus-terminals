@@ -17,6 +17,7 @@ import { Agents } from '../agents.ts'
 import type { AgentEvent, AgentHost, Entry, TerminalFacts } from '../agents.ts'
 import { OUT_FILTER } from '../out-filter.ts'
 import type { Attachment } from '../streams.ts'
+import type { TopicAsk, TopicMaker } from '../topics.ts'
 import { fakeHc } from './fake-hc.ts'
 import type { FakeHc } from './fake-hc.ts'
 
@@ -145,13 +146,13 @@ afterEach(() => {
   hosts.clear()
 })
 
-function setup(): { host: ReturnType<typeof localHost>; root: string; agents: () => Agents } {
+function setup(): { host: ReturnType<typeof localHost>; root: string; agents: (topics?: TopicMaker) => Agents } {
   fs.mkdirSync(TMP, { recursive: true })
   const root = fs.mkdtempSync(path.join(TMP, 'agents-'))
   const host = localHost(root)
   hosts.add(host)
   // A new Agents over the same host is what a restarted server is.
-  const agents = () => {
+  const agents = (topics?: TopicMaker) => {
     const made = new Agents(
       host,
       {
@@ -160,6 +161,7 @@ function setup(): { host: ReturnType<typeof localHost>; root: string; agents: ()
         tools: { argv: [process.execPath, FAKE], env: { FAKE_ACP_MCP: '1' } },
       },
       quiet,
+      topics,
     )
     managers.add(made)
     return made
@@ -1282,4 +1284,94 @@ test('a resumed agent asks under the ids of its run before: a permission and a q
   const back = (await later.get(id)).agent
   assert.equal(back.questions.length, 1)
   assert.equal(back.pending.length, 0)
+})
+
+test('what an agent does: the tool call in progress, else thinking or writing; nothing between turns', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id, doing } = await manager.start({ kind: 'fake', cwd: root, mode: 'auto' })
+  assert.equal(doing, null)
+  const heard: (string | null)[] = []
+  manager.subscribe((event) => {
+    if (event.type === 'agent' && event.agent.id === id && heard.at(-1) !== event.agent.doing)
+      heard.push(event.agent.doing)
+  })
+  // A turn with a tool call that waits for a permission: its title, until it is answered.
+  await manager.prompt(id, 'permission please')
+  await until(async () => (await manager.get(id)).agent.pending.length === 1, 'the permission was asked')
+  assert.equal((await manager.get(id)).agent.doing, 'Write probe.txt')
+  manager.decide(id, '#901', 'allow')
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
+  assert.equal((await manager.get(id)).agent.doing, null)
+  // A turn of words alone: writing, heard to the listeners as it changes.
+  await manager.prompt(id, 'slow')
+  await until(async () => (await entriesOf(manager, id)).at(-1)?.kind === 'agent', 'the turn brought its first words')
+  assert.equal((await manager.get(id)).agent.doing, 'writing')
+  manager.cancel(id)
+  await until(async () => (await lastTurn(manager, id)) === 'cancelled', 'the turn was cancelled')
+  assert.equal((await manager.get(id)).agent.doing, null)
+  assert.deepEqual(heard.slice(0, 2), ['thinking', 'Write probe.txt'])
+  assert.ok(heard.includes('writing'))
+  assert.equal(heard.at(-1), null)
+})
+
+test('a conversation gets its topic after the first turn, kept over a restart; again only when due; never for an agent started without', async () => {
+  const { root, agents } = setup()
+  const asks: TopicAsk[] = []
+  let answer: string | undefined | Error = 'Echo of a greeting'
+  const maker: TopicMaker = async (ask) => {
+    asks.push(ask)
+    if (answer instanceof Error) throw answer
+    return answer
+  }
+  const manager = agents(maker)
+  const started = await manager.start({ kind: 'fake', cwd: root })
+  assert.equal(started.topic, null)
+  await manager.prompt(started.id, 'hello')
+  await until(async () => (await manager.get(started.id)).agent.topic !== null, 'the topic was made')
+  assert.equal((await manager.get(started.id)).agent.topic, 'Echo of a greeting')
+  assert.deepEqual(asks, [{ prompts: ['hello'], answer: 'echo: hello' }])
+
+  // More turns, but not five prompts and an hour: nothing more is asked.
+  await manager.prompt(started.id, 'again')
+  await until(
+    async () => (await entriesOf(manager, started.id)).filter((e) => e.kind === 'turn').length === 2,
+    'the second turn ended',
+  )
+  assert.equal(asks.length, 1)
+
+  // A restart of the server finds the topic on the agent's terminal.
+  const again = agents(maker)
+  await again.recover()
+  assert.equal((await again.get(started.id)).agent.topic, 'Echo of a greeting')
+
+  // An agent started without topics is never asked about, and a restart keeps that.
+  const silent = await again.start({ kind: 'fake', cwd: root, topic: false })
+  await again.prompt(silent.id, 'hello')
+  await until(async () => (await lastTurn(again, silent.id)) === 'end_turn', 'the turn ended')
+  const third = agents(maker)
+  await third.recover()
+  await third.prompt(silent.id, 'more')
+  await until(
+    async () => (await entriesOf(third, silent.id)).filter((e) => e.kind === 'turn').length === 2,
+    'its second turn ended',
+  )
+  assert.equal((await third.get(silent.id)).agent.topic, null)
+  assert.equal(asks.length, 1)
+
+  // A model that fails leaves no topic and stops nothing: the turn ends as ever.
+  answer = new Error('OpenRouter answered 500')
+  const other = await third.start({ kind: 'fake', cwd: root })
+  await third.prompt(other.id, 'hello')
+  await until(async () => asks.length === 2, 'the model was asked')
+  await until(async () => (await lastTurn(third, other.id)) === 'end_turn', 'the turn ended')
+  assert.equal((await third.get(other.id)).agent.topic, null)
+
+  // Without a maker (no key) no agent has a topic.
+  const { root: bare, agents: without } = setup()
+  const plain = without()
+  const one = await plain.start({ kind: 'fake', cwd: bare })
+  await plain.prompt(one.id, 'hello')
+  await until(async () => (await lastTurn(plain, one.id)) === 'end_turn', 'the turn ended')
+  assert.equal((await plain.get(one.id)).agent.topic, null)
 })

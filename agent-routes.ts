@@ -200,6 +200,14 @@ const AgentView = Type.Object(
           'The prompts sent during a turn of an agent without steering: each starts a turn of its own once the one that is on ends, the oldest first. agent.cancel drops them, as the end of the agent does and a restart of the server.',
       },
     ),
+    topic: Type.Union([Type.String(), Type.Null()], {
+      description:
+        "What the conversation is about, in a few words and in its own language, made by a small model (the settings' topicModel, through OpenRouter) after the agent's first turn, and again at a turn's end once five more prompts were sent and an hour has passed. null: none yet, no key for the model, or an agent started with topic false.",
+    }),
+    doing: Type.Union([Type.String(), Type.Null()], {
+      description:
+        'What the agent does right now: the title of the tool call in progress, else `thinking` or `writing`, as its last words were a thought or its answer. null between turns.',
+    }),
     mcp: Type.Boolean({
       description:
         "The agent's adapter takes MCP servers over ACP (mcpCapabilities.acp): a module that serves tools to agents reaches it, from a session opened while that module served.",
@@ -310,6 +318,8 @@ const AgentView = Type.Object(
         files: true,
         steering: true,
         held: [],
+        topic: 'Review of the payment form',
+        doing: null,
         mcp: true,
         sessionId: 'f5f1a932-8123-4a3b-9e32-b9703843d1c5',
         mode: 'default',
@@ -429,6 +439,12 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
                 maxLength: 200_000,
                 description:
                   "Added to the agent's own system prompt (ACP systemPrompt, mode append): for this session, and again when it is resumed.",
+              }),
+            ),
+            topic: Type.Optional(
+              Type.Boolean({
+                description:
+                  "false: no topic is ever made for this agent's conversation, so nothing of it is sent to the topics' model (an agent a module starts for a task of its own, which nobody reads). Default true.",
               }),
             ),
           },
