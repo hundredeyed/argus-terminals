@@ -14,8 +14,9 @@ import type { FastifyInstance } from 'fastify'
 import { buildServer } from '../../../src/server.ts'
 import { auth, onlyModules, testConfig, TOKEN, within } from '../../../test/helpers.ts'
 import { Agents } from '../agents.ts'
-import type { AgentEvent, AgentHost, Entry, TerminalFacts } from '../agents.ts'
+import type { AgentError, AgentEvent, AgentHost, Entry, TerminalFacts } from '../agents.ts'
 import { OUT_FILTER } from '../out-filter.ts'
+import type { Exchange, RecapMaker } from '../recaps.ts'
 import type { Attachment } from '../streams.ts'
 import type { TopicAsk, TopicMaker } from '../topics.ts'
 import { fakeHc } from './fake-hc.ts'
@@ -146,13 +147,17 @@ afterEach(() => {
   hosts.clear()
 })
 
-function setup(): { host: ReturnType<typeof localHost>; root: string; agents: (topics?: TopicMaker) => Agents } {
+function setup(): {
+  host: ReturnType<typeof localHost>
+  root: string
+  agents: (topics?: TopicMaker, recaps?: RecapMaker) => Agents
+} {
   fs.mkdirSync(TMP, { recursive: true })
   const root = fs.mkdtempSync(path.join(TMP, 'agents-'))
   const host = localHost(root)
   hosts.add(host)
   // A new Agents over the same host is what a restarted server is.
-  const agents = (topics?: TopicMaker) => {
+  const agents = (topics?: TopicMaker, recaps?: RecapMaker) => {
     const made = new Agents(
       host,
       {
@@ -162,6 +167,7 @@ function setup(): { host: ReturnType<typeof localHost>; root: string; agents: (t
       },
       quiet,
       topics,
+      recaps,
     )
     managers.add(made)
     return made
@@ -1374,6 +1380,163 @@ test('a conversation gets its topic after the first turn, kept over a restart; a
   await plain.prompt(one.id, 'hello')
   await until(async () => (await lastTurn(plain, one.id)) === 'end_turn', 'the turn ended')
   assert.equal((await plain.get(one.id)).agent.topic, null)
+})
+
+// An AgentError of that code and status.
+const refused = (code: string, status: number) => (err: AgentError) => {
+  assert.equal(err.code, code)
+  assert.equal(err.statusCode, status)
+  return true
+}
+
+test('a recap is made from the last prompts and their answers when asked, and once while nothing new was said', async () => {
+  const { root, agents } = setup()
+  const asks: Exchange[][] = []
+  let answer: string | undefined | Error = 'Echoes\n• two prompts echoed'
+  const maker: RecapMaker = async (ask) => {
+    asks.push(ask)
+    if (answer instanceof Error) throw answer
+    return answer
+  }
+  const manager = agents(undefined, maker)
+  await assert.rejects(manager.recap('a00000000', 20), refused('TERMINALS_AGENT_NOT_FOUND', 404))
+  const started = await manager.start({ kind: 'fake', cwd: root })
+  await assert.rejects(manager.recap(started.id, 20), refused('TERMINALS_RECAP_EMPTY', 409))
+  await manager.prompt(started.id, 'hello')
+  await until(async () => (await lastTurn(manager, started.id)) === 'end_turn', 'the turn ended')
+  // What was pressed on a form is no prompt of a person.
+  await manager.prompt(started.id, '```a2ui-action\n{}\n```')
+  await until(
+    async () => (await entriesOf(manager, started.id)).filter((e) => e.kind === 'turn').length === 2,
+    'the second turn ended',
+  )
+  await manager.prompt(started.id, 'again')
+  await until(
+    async () => (await entriesOf(manager, started.id)).filter((e) => e.kind === 'turn').length === 3,
+    'the third turn ended',
+  )
+
+  const first = await manager.recap(started.id, 20)
+  assert.equal(first.recap, 'Echoes\n• two prompts echoed')
+  assert.equal(first.prompts, 2)
+  assert.match(first.at, ISO)
+  assert.equal(asks.length, 1)
+  const [one, two, ...rest] = asks.at(0) ?? []
+  assert.deepEqual([one?.prompt, two?.prompt, rest.length], ['hello', 'again', 0])
+  assert.match(one?.answer ?? '', /^echo: hello\n/)
+  assert.equal(two?.answer, 'echo: again')
+
+  // Asked again with nothing new: the same recap, and the model is not asked. Another count is another recap.
+  assert.deepEqual(await manager.recap(started.id, 20), first)
+  assert.equal(asks.length, 1)
+  assert.equal((await manager.recap(started.id, 1)).prompts, 1)
+  assert.equal(asks.length, 2)
+  assert.deepEqual(asks[1], [{ prompt: 'again', answer: 'echo: again' }])
+
+  // A new prompt, and the recap is made again; a model that fails is said, and asked again the next time.
+  await manager.prompt(started.id, 'more')
+  await until(
+    async () => (await entriesOf(manager, started.id)).filter((e) => e.kind === 'turn').length === 4,
+    'the fourth turn ended',
+  )
+  answer = new Error('OpenRouter answered 500: down')
+  await assert.rejects(manager.recap(started.id, 20), (err: AgentError) => {
+    assert.equal(err.message, 'OpenRouter answered 500: down')
+    return refused('TERMINALS_RECAP_FAILED', 502)(err)
+  })
+  answer = undefined
+  await assert.rejects(manager.recap(started.id, 20), refused('TERMINALS_RECAP_FAILED', 502))
+  answer = 'Echoes\n• three prompts echoed'
+  const later = await manager.recap(started.id, 20)
+  assert.equal(later.prompts, 3)
+  assert.equal(asks.length, 5)
+
+  // Nothing of an agent started without topics is sent to a model; and without a maker (no key) no recap is made.
+  const silent = await manager.start({ kind: 'fake', cwd: root, topic: false })
+  await manager.prompt(silent.id, 'hello')
+  await until(async () => (await lastTurn(manager, silent.id)) === 'end_turn', 'the turn ended')
+  await assert.rejects(manager.recap(silent.id, 20), refused('TERMINALS_RECAP_OFF', 409))
+  assert.equal(asks.length, 5)
+  const plain = agents()
+  await plain.recover()
+  await assert.rejects(plain.recap(started.id, 20), refused('TERMINALS_RECAP_NO_KEY', 409))
+})
+
+test('a turn the agent begins by itself shows it busy, and ends with a turn entry of its own; the files give the same', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'fake', cwd: root })
+  const busy: boolean[] = []
+  manager.subscribe((event) => {
+    if (event.type === 'agent' && event.agent.id === id && busy.at(-1) !== event.agent.busy) busy.push(event.agent.busy)
+  })
+  await manager.prompt(id, 'own turn please')
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
+  // The agent says it works, with no prompt: it is busy, and what it does shows.
+  await until(async () => {
+    const { agent } = await manager.get(id)
+    return agent.busy && agent.doing === 'writing'
+  }, 'the agent is busy on a turn of its own')
+  await until(async () => (await entriesOf(manager, id)).length === 5, 'its own turn ended')
+  const expected: Entry[] = [
+    { kind: 'user', text: 'own turn please' },
+    { kind: 'agent', text: 'echo: own turn please' },
+    { kind: 'turn', stopReason: 'end_turn' },
+    { kind: 'agent', text: 'by myself, done' },
+    { kind: 'turn', stopReason: 'end_turn', own: true },
+  ]
+  assert.deepEqual(await entriesOf(manager, id), expected)
+  const rested = (await manager.get(id)).agent
+  assert.deepEqual([rested.busy, rested.doing], [false, null])
+  assert.deepEqual(busy, [true, false, true, false])
+
+  // A prompt sent during such a turn is taken into it: the turn is the prompt's from there, and ends once.
+  await manager.prompt(id, 'own turn again')
+  await until(
+    async () => said((await entriesOf(manager, id)).at(-1)) === 'by myself',
+    'the agent began a turn of its own',
+  )
+  assert.equal((await manager.get(id)).agent.busy, true)
+  await manager.prompt(id, 'meanwhile')
+  await until(
+    async () => (await entriesOf(manager, id)).filter((e) => e.kind === 'turn').length === 4,
+    'the turn ended',
+  )
+  expected.push(
+    { kind: 'user', text: 'own turn again' },
+    { kind: 'agent', text: 'echo: own turn again' },
+    { kind: 'turn', stopReason: 'end_turn' },
+    { kind: 'agent', text: 'by myself' },
+    { kind: 'user', text: 'meanwhile' },
+    { kind: 'agent', text: 'echo: meanwhile' },
+    { kind: 'turn', stopReason: 'end_turn' },
+  )
+  assert.deepEqual(await entriesOf(manager, id), expected)
+  assert.equal((await manager.get(id)).agent.busy, false)
+
+  // A restart of the server reads the same conversation from the files.
+  const again = agents()
+  await again.recover()
+  assert.deepEqual(await entriesOf(again, id), expected)
+  assert.equal((await again.get(id)).agent.busy, false)
+
+  // An agent that ends in the middle of a turn of its own: the turn is marked interrupted once it is resumed.
+  await again.prompt(id, 'own turn once more')
+  await until(
+    async () => said((await entriesOf(again, id)).at(-1)) === 'by myself',
+    'the agent began a turn of its own',
+  )
+  assert.equal((await again.get(id)).agent.busy, true)
+  await again.kill(id)
+  await until(async () => (await again.get(id)).agent.state === 'finished', 'the agent ended')
+  assert.equal((await again.get(id)).agent.busy, false)
+  await again.resume(id)
+  assert.deepEqual((await entriesOf(again, id)).slice(-3), [
+    { kind: 'turn', stopReason: 'end_turn' },
+    { kind: 'agent', text: 'by myself' },
+    { kind: 'turn', stopReason: 'interrupted', own: true },
+  ])
+  assert.equal((await again.get(id)).agent.busy, false)
 })
 
 test('what an agent wrote between turns stays before the next prompt, as it came, when the files are read again', async () => {

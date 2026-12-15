@@ -28,6 +28,12 @@ const dir = process.env.FAKE_ACP_DIR ?? process.cwd()
 const send = (message: Json) => {
   if (message.id !== undefined && message.id === turn && 'result' in message) turn = undefined
   process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
+  // Claude Code rests once a prompt's turn has ended.
+  if (working !== undefined && message.id === working.id && 'result' in message) {
+    const { sessionId } = working
+    working = undefined
+    stateIs(sessionId, 'idle')
+  }
 }
 const update = (sessionId: string, value: Json) => {
   send({ method: 'session/update', params: { sessionId, update: value } })
@@ -109,7 +115,29 @@ const instructionsOf = (params: Json): string => {
   return given === undefined ? '' : `${given.mode ?? ''}: ${(given.content ?? []).map((c) => c.text ?? '').join('')}`
 }
 
+// Whether the session was opened asking for Claude Code's state (_meta.claudeCode.emitRawSDKMessages), as Claude's
+// adapter takes it; and the end of a turn of its own that is on.
+let states = false
+let own: NodeJS.Timeout | undefined
+// The prompt whose turn is on.
+let working: { id: unknown; sessionId: string } | undefined
+function stateIs(sessionId: string, state: string): void {
+  if (!states) return
+  send({
+    method: '_claude/sdkMessage',
+    params: { sessionId, message: { type: 'system', subtype: 'session_state_changed', state } },
+  })
+}
+const statesOf = (params: Json): boolean =>
+  ((params._meta as { claudeCode?: { emitRawSDKMessages?: unknown } } | undefined)?.claudeCode?.emitRawSDKMessages ??
+    false) !== false
+
 async function prompt(id: unknown, sessionId: string, text: string): Promise<void> {
+  // A prompt during a turn of its own is taken into it: the turn ends with the prompt's answer.
+  if (own === undefined) stateIs(sessionId, 'running')
+  clearTimeout(own)
+  own = undefined
+  working = { id, sessionId }
   turn = id
   if (text.includes('die')) process.exit(1)
   if (text.includes('question')) {
@@ -315,6 +343,19 @@ async function prompt(id: unknown, sessionId: string, text: string): Promise<voi
   update(sessionId, { sessionUpdate: 'usage_update', used: 10, size: 1000 })
   remember(sessionId, { prompt: text, reply: `echo: ${text}` })
   send({ id, result: { stopReason: 'end_turn' } })
+  // A turn of its own a moment after the prompt's: Claude Code's state says when it begins and ends, and its words
+  // come between. A prompt sent meanwhile is taken into it (see below).
+  if (text.includes('own turn')) {
+    setTimeout(() => {
+      stateIs(sessionId, 'running')
+      chunk(sessionId, 'by myself')
+      own = setTimeout(() => {
+        own = undefined
+        chunk(sessionId, ', done')
+        stateIs(sessionId, 'idle')
+      }, 400)
+    }, 100)
+  }
   // Words of its own after the turn, with no prompt: as Claude Code writes when it begins a turn by itself.
   if (text.includes('unasked')) {
     setTimeout(() => {
@@ -352,6 +393,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       })
       break
     case 'session/new':
+      states = statesOf(params)
       instructions = instructionsOf(params)
       mcpServers = mcpServersOf(params)
       send({ id, result: { sessionId: `s${String(process.pid)}`, modes: MODES, configOptions: configOptions() } })
@@ -366,6 +408,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       })
       break
     case 'session/load': {
+      states = statesOf(params)
       instructions = instructionsOf(params)
       mcpServers = mcpServersOf(params)
       const sessionId = String(params.sessionId)

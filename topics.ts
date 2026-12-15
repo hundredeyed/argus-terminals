@@ -1,6 +1,8 @@
 // The topic of an agent's conversation: a few words that say what it is about, made by a small model through
 // OpenRouter and shown by a client under the agent's name. When to ask and what to send are decided here, pure; the
-// one function that reaches the network is openrouterTopics. Nothing is asked without a key.
+// one function that asks the model is openrouterTopics (through openrouter.ts). Nothing is asked without a key.
+import { openrouterChat } from './openrouter.ts'
+import type { ChatMessage, OpenrouterOptions } from './openrouter.ts'
 
 /** A topic as it is kept: its words, when it was made, and how many prompts the conversation had then. */
 export interface Topic {
@@ -64,7 +66,7 @@ const SYSTEM = [
 ].join(' ')
 
 /** The messages of the request. */
-export function topicMessages(ask: TopicAsk): { role: 'system' | 'user'; content: string }[] {
+export function topicMessages(ask: TopicAsk): ChatMessage[] {
   const parts: string[] = []
   if (ask.topic !== undefined)
     parts.push(
@@ -104,54 +106,12 @@ export function topicOf(label: string | undefined): Topic | undefined {
   return { text, at: Number(at), prompts: Number(prompts) }
 }
 
-const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null
-
-/**
- * Topics from a chat model of OpenRouter. The key goes in one header and is never in an error's message. With `zdr`
- * only providers that keep no data and train on none are asked.
- */
-export function openrouterTopics(options: {
-  key: string
-  model: string
-  url: string
-  zdr: boolean
-  fetch?: typeof fetch
-}): TopicMaker {
-  const call = options.fetch ?? fetch
-  const url = `${options.url.replace(/\/+$/, '')}/chat/completions`
+/** Topics from a chat model (openrouter.ts). With `zdr` only providers that keep no data and train on none are asked. */
+export function openrouterTopics(options: OpenrouterOptions): TopicMaker {
+  const chat = openrouterChat(options)
   return async (ask) => {
-    let response: Response
-    try {
-      response = await call(url, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${options.key}`, 'content-type': 'application/json' },
-        body: JSON.stringify({
-          model: options.model,
-          messages: topicMessages(ask),
-          // A topic is a dozen tokens; the rest is room for a model that thinks before it answers.
-          max_tokens: 400,
-          temperature: 0.2,
-          reasoning: { enabled: false },
-          ...(options.zdr && { provider: { zdr: true, data_collection: 'deny' } }),
-        }),
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      })
-    } catch (err) {
-      // The cause may quote the request; only its kind is passed on.
-      const reason = err instanceof Error && err.name === 'TimeoutError' ? 'did not answer in time' : 'was not reached'
-      // oxlint-disable-next-line preserve-caught-error -- the cause may quote the request, which carries the key
-      throw new Error(`OpenRouter ${reason}`)
-    }
-    const body: unknown = await response.json().catch(() => undefined)
-    if (!response.ok) {
-      const said = isObject(body) && isObject(body.error) ? body.error.message : undefined
-      throw new Error(
-        `OpenRouter answered ${String(response.status)}${typeof said === 'string' ? `: ${said.slice(0, 300)}` : ''}`,
-      )
-    }
-    const [choice] = isObject(body) && Array.isArray(body.choices) ? (body.choices as unknown[]) : []
-    const message = isObject(choice) ? choice.message : undefined
-    const content = isObject(message) ? message.content : undefined
-    return typeof content === 'string' ? cleanTopic(content) : undefined
+    // A topic is a dozen tokens; the rest is room for a model that thinks before it answers.
+    const said = await chat(topicMessages(ask), { maxTokens: 400, timeoutMs: TIMEOUT_MS })
+    return said === undefined ? undefined : cleanTopic(said)
   }
 }

@@ -88,7 +88,16 @@ test('every herdr-core method is a route, described by herdr-core; the two strea
   const agentRoutes: unknown[] = skill.endpoints.filter((e: { url: string }) =>
     e.url.startsWith('/api/terminals/agent.'),
   )
-  assert.equal(agentRoutes.length, 18)
+  assert.equal(agentRoutes.length, 19)
+  // A refusal of an agents' route has a code, which tells a client it from a server without the route.
+  const recap = await app.inject({
+    method: 'POST',
+    url: '/api/terminals/agent.recap',
+    headers: auth,
+    payload: { agent: 'a00000000' },
+  })
+  assert.equal(recap.statusCode, 404)
+  assert.equal(recap.json().code, 'TERMINALS_AGENT_NOT_FOUND')
   assert.equal(skill.endpoints.length, methods.length + agentRoutes.length)
   for (const m of methods) {
     const streamed = m.name === 'terminal.attach' || m.name === 'events.subscribe'

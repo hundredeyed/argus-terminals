@@ -67,8 +67,14 @@ once per call and parse its output, or implement the socket protocol, the framin
   line; it does not move while the entry grows or its status changes, and it outlives a restart of the server. The
   entries keep their order over a restart too (0.2.25): what an agent wrote between two turns (Claude Code compacts
   its context when idle, and begins turns of its own) stays before the prompt sent after it, so an entry's index
-  names the same entry before and after. An
-  entry written before version 0.2.9 has none (a prompt sent before it, and what an agent started before it wrote and
+  names the same entry before and after. A turn Claude Code begins by itself (a background task's notification, a
+  scheduled wakeup, another session's message, compacting when idle) is a turn too (0.2.26): the agent is `busy` and
+  says what it is `doing` while it runs, and it ends with `{kind:"turn", stopReason:"end_turn", own:true}`
+  (`interrupted` when the agent ended in it). It has no prompt; one sent during it is taken into it, and the turn
+  then ends with that prompt's answer, as any turn, without `own`. `agent.cancel` stops it. The server knows of such
+  a turn from Claude's adapter, which it asks for Claude Code's state when it opens the session: an agent started
+  before 0.2.26 says nothing of it until it is resumed (`agent.kill`, `agent.resume`). An
+  entry written before version 0.2.9 has no `at` (a prompt sent before it, and what an agent started before it wrote and
   the server reads again after a restart). A **permission** is a question the agent asks before a tool runs, with options (kinds `allow_once`,
   `allow_always`, `reject_once`, `reject_always`); it waits in `pending` until `agent.permission` answers it. A
   **mode** (one of the agent's `modes`) sets how much it may do without asking.
@@ -306,6 +312,35 @@ sent and an hour has passed since, from the last six prompts and the topic there
 another). An agent nobody writes to is never asked about again. A model that fails gives no topic, is tried again
 no sooner than five minutes later, and stops nothing. `agent.start` with `"topic": false` starts an agent that
 never gets one, and of whose conversation nothing is sent (a module's own agent, which nobody reads).
+
+`agent.recap` (0.2.26) answers a recap of an agent's conversation, for the operator who comes back to it and wants
+to remember where it stands:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"agent":"a1b2c3d4","prompts":20}' http://127.0.0.1:7700/api/terminals/agent.recap
+```
+
+```json
+{
+  "recap": "Review of the payment form before the release\n• The validation of the card number is fixed and tested\n• Left: the error texts in German\n• Next: run the form against the sandbox",
+  "prompts": 12,
+  "at": "2026-12-15T11:20:31.512Z"
+}
+```
+
+`recap` is 3 to 6 lines of plain text in the conversation's language: what the work is, then points beginning with
+`• ` (what was done, what is left, the next step). `prompts` (1 to 50, 20 unless given) is how many of the last
+prompts to recap; the answer's `prompts` says how many it covers, fewer in a shorter conversation. The topics' model
+makes it (`topicModel`, with `openrouterApiKey`), from those prompts (the first 800 characters of each) and the end
+of what the agent answered each (its last 700 characters); tool calls, thoughts, pictures, files and what was pressed
+on a form are not sent. It is made only when a client asks, never by the server itself, and the last one for an
+agent and a count of prompts is answered again, with its own `at`, while what it was made from has not changed: the
+same question with nothing new costs nothing. The recaps are kept in memory; a restart of the server forgets them.
+Refusals: 404 `TERMINALS_AGENT_NOT_FOUND`; 409 `TERMINALS_RECAP_NO_KEY` when the settings have no
+`openrouterApiKey`, `TERMINALS_RECAP_OFF` for an agent started with `"topic": false`, `TERMINALS_RECAP_EMPTY` for
+one that was sent no prompt yet; 502 `TERMINALS_RECAP_FAILED`, with the reason in `message`, when the model could
+not be asked or gave nothing (the next ask tries again). No AI agent may call it.
 
 `agent.cancel` stops the turn (`stopReason` `cancelled`) and drops the prompts held for its end. `agent.mode` switches the mode. `options` in the agent are its
 session settings as the agent gives them (ACP `configOptions`: model, effort, mode, ...), each `{id, name, category,
@@ -688,14 +723,15 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
   as one kept apart for tests. It is not used when `socket` or `HC_SOCKET` is set.
 - `reconnectMs`: how long to wait between tries to reach herdr-core while it is not there. Lower it if the routes
   should come back sooner after herdr-core starts.
-- `openrouterApiKey`: an [OpenRouter](https://openrouter.ai) API key, for the `topic` of the agents' conversations.
-  Empty (the default): no topic is made and nothing of a conversation leaves the server. No environment variable
-  is read for it. With it, parts of every agent's conversation go to OpenRouter (see Security).
-- `topicModel`: the chat model that names the conversations, `deepseek/deepseek-v4.1-flash` unless set: a small,
-  cheap one is enough (a topic costs a few hundred tokens).
+- `openrouterApiKey`: an [OpenRouter](https://openrouter.ai) API key, for the `topic` of the agents' conversations
+  and for `agent.recap`. Empty (the default): neither is made and nothing of a conversation leaves the server. No
+  environment variable is read for it. With it, parts of every agent's conversation go to OpenRouter (see Security).
+- `topicModel`: the chat model that names the conversations and writes their recaps,
+  `deepseek/deepseek-v4.1-flash` unless set: a small, cheap one is enough (a topic costs a few hundred tokens, a
+  recap of 20 prompts some ten thousand).
 - `zeroDataRetention`: `true` unless set: OpenRouter is asked for providers that keep no data and train on none
-  (`provider.zdr`, `data_collection: deny`). A model no such provider serves then gives no topic; the log says so
-  (`an agent's topic could not be made`).
+  (`provider.zdr`, `data_collection: deny`). A model no such provider serves then gives no topic and no recap; the
+  log says so (`an agent's topic could not be made`, `an agent's recap could not be made`).
 - `openrouterUrl`: OpenRouter's API, `https://openrouter.ai/api/v1`; another address only for a test.
 - `agents`: the kinds `agent.start` can run, each `{ "argv": [...], "env": {...} }`: an ACP adapter's command line,
   run on the agent's machine through `/bin/sh`, with the extra environment. The default runs the adapters through
@@ -840,6 +876,10 @@ a provider of `topicModel`: the first prompt of each conversation (its first 600
 characters of the agent's answer, and later, at most once an hour for a conversation that goes on, its last six
 prompts (600 characters each) with the topic so far. That is every agent of this server, whatever it works on,
 agents in hvm workspaces and on other machines included; only one started with `"topic": false` is left out.
+And when a client asks for a recap (`agent.recap`), the last prompts of that one conversation (20 unless the client
+says another count, at most 50; 800 characters each) with the last 700 characters of what the agent answered each:
+more of a conversation than a topic takes, and the agent's own words, which may quote what it read. An agent started
+with `"topic": false` gets no recap either.
 Pictures and files of a prompt are not sent, nor tool calls. `zeroDataRetention` narrows the providers to those
 that say they keep nothing; it is their word. The key is sent in one header and is in no log, error or answer.
 

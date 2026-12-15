@@ -8,6 +8,8 @@
 import { createHash, randomBytes } from 'node:crypto'
 
 import { OUT_FILTER, STAMP } from './out-filter.ts'
+import { recapAsk } from './recaps.ts'
+import type { Exchange, Recap, RecapMaker } from './recaps.ts'
 import type { Attachment } from './streams.ts'
 import { TOPIC_OFF, topicAsk, topicDue, topicLabel, topicOf } from './topics.ts'
 import type { Topic, TopicMaker } from './topics.ts'
@@ -122,6 +124,8 @@ const LABEL_TOPIC = 'argus.topic'
 const TOPIC_RETRY_MS = 5 * 60_000
 // How far back in a turn the tool call in progress is looked for, and how much of its title is said.
 const DOING_ENTRIES = 200
+// How many recaps are kept (one per agent and count of prompts asked for).
+const RECAPS_KEPT = 200
 const DOING_CHARS = 120
 
 /** What an agent waits for a person with, the most pressing first. */
@@ -325,7 +329,8 @@ export type Entry = { at?: string } & (
       locations?: unknown[]
       input?: unknown
     }
-  | { kind: 'turn'; stopReason: string }
+  // own: a turn the agent began by itself, with no prompt (see #stateChanged).
+  | { kind: 'turn'; stopReason: string; own?: true }
 )
 
 /** A prompt that waits for the turn that is on to end: its words, and how many pictures and files go with it. */
@@ -426,6 +431,10 @@ interface Logger {
   warn(obj: object, msg: string): void
 }
 
+// What Claude's adapter sends a client that asked for Claude Code's own messages (open()): one of them each.
+const SDK_MESSAGE = '_claude/sdkMessage'
+// The ones asked for: the session's state, `running` and `idle`.
+const SDK_MESSAGES = [{ type: 'system', subtype: 'session_state_changed' }]
 // The request that puts a prompt into the running turn (Claude's adapter says it takes it in initialize, _meta.steering).
 const STEERING = '_session/steering'
 
@@ -550,6 +559,8 @@ class Agent {
   #held: { blocks: Json[]; view: HeldPrompt }[] = []
   #placed = 0
   #turns = 0
+  // A turn the agent began by itself is on (see #stateChanged).
+  #own = false
   #replaying = false
 
   constructor(
@@ -736,6 +747,28 @@ class Agent {
     return { prompts, answer }
   }
 
+  // What a recap is made from: the last `most` prompts the agent was sent, oldest first, each with the words the
+  // agent said till the next one. Tool calls, thoughts and what a subagent said are left out, and so is what was
+  // pressed on a form, as for a topic.
+  exchanges(most: number): Exchange[] {
+    const found: Exchange[] = []
+    let said: string[] = []
+    for (let at = this.entries.length - 1; at >= 0 && found.length < most; at--) {
+      const entry = this.entries[at]
+      if (entry === undefined) continue
+      if (entry.kind === 'agent' && entry.parent === undefined) said.push(entry.text)
+      else if (
+        entry.kind === 'user' &&
+        entry.text.trim() !== '' &&
+        !entry.text.trimStart().startsWith('```a2ui-action')
+      ) {
+        found.push({ prompt: entry.text, answer: said.toReversed().join('\n') })
+        said = []
+      }
+    }
+    return found.toReversed()
+  }
+
   // What the agent does in the turn that is on: the tool call it began last and has not ended, else what its last
   // words were (a thought, or its answer). Calls a turn before left open do not count: the look stops at the turn's
   // start.
@@ -821,7 +854,7 @@ class Agent {
     }
     // A prompt whose turn has brought nothing yet, and whether a turn is still on.
     while (this.#placed < this.#prompts.length && this.#placed <= this.#turns) this.#place(true)
-    this.busy = this.state !== 'finished' && this.#prompts.length > this.#turns
+    this.busy = this.state !== 'finished' && (this.#prompts.length > this.#turns || this.#own)
     // An agent of before the operator's reading was kept: all it said so far counts as seen.
     this.seen ??= this.entries.length
   }
@@ -1035,11 +1068,15 @@ class Agent {
         systemPrompt = { ...systemPrompt, mode: 'append', content: [...content, { type: 'text', text: extra }] }
       }
     }
+    // Claude's adapter is asked to pass on when Claude Code's session begins to work and when it rests (see
+    // #stateChanged); it is ACP's _meta, which another adapter passes over.
+    const asked = { claudeCode: { emitRawSDKMessages: SDK_MESSAGES } }
     if (resume === undefined) {
       await this.request('session/new', {
         cwd: this.cwd,
         mcpServers: await this.#mcpServers(),
         ...(systemPrompt !== undefined && { systemPrompt }),
+        _meta: asked,
       })
     } else {
       this.#skipUntil = `${this.#run}.${String(this.#seq + 1)}`
@@ -1048,6 +1085,7 @@ class Agent {
         cwd: this.cwd,
         mcpServers: await this.#mcpServers(),
         ...(systemPrompt !== undefined && { systemPrompt }),
+        _meta: asked,
       })
     }
     this.state = 'live'
@@ -1087,7 +1125,9 @@ class Agent {
       blocks.push({ type: 'resource', resource: { uri: file.uri, mimeType: file.mimeType, ...contents } })
     }
     if (words !== '') blocks.push({ type: 'text', text: words })
-    if (!this.busy) this.#send(this.sessionId, blocks)
+    // During a turn the agent began by itself a prompt is sent as at rest: the agent takes it into that turn, which
+    // is the prompt's from then on and ends with its answer (tried on claude-agent-acp 0.112.0).
+    if (!this.busy || this.#own) this.#send(this.sessionId, blocks)
     else if (this.steering) await this.#steer(this.sessionId, blocks)
     else this.#hold(blocks, words, images.length, files.length)
   }
@@ -1218,6 +1258,8 @@ class Agent {
     if (prompt === undefined) return
     if (!sure && this.#replaying && this.#sentLater(prompt)) return
     this.#placed += 1
+    // A turn of the agent's own that was on is this prompt's from here.
+    this.#own = false
     this.#pushPrompt(prompt)
   }
 
@@ -1262,6 +1304,33 @@ class Agent {
       }
     } else if (method === '$/cancel_request' && isJson(message.params))
       this.#withdrawn(idOf({ id: message.params.requestId }))
+    else if (method === SDK_MESSAGE && isJson(message.params) && isJson(message.params.message)) {
+      const { type, subtype, state } = message.params.message
+      if (this.#skipUntil === undefined && type === 'system' && subtype === 'session_state_changed')
+        this.#stateChanged(text(state))
+    }
+  }
+
+  // Claude Code says when its session begins to work and when it rests (asked for in open()). A turn a prompt began
+  // ends with the prompt's answer, and these are passed over for it. But Claude Code also begins turns by itself: a
+  // background task's notification, a scheduled wakeup, another session's message, compacting when idle. Such a turn
+  // has no prompt and no stopReason, so this is the one sign of it: the agent is busy from `running`, and at `idle`
+  // the turn ends with an entry {kind:"turn", own:true}. Read again from the files, the same lines give the same.
+  #stateChanged(state: string | undefined): void {
+    // One of the things a turn brings: a prompt sent before this line stands before it.
+    this.#place()
+    const prompted = this.#placed > this.#turns
+    if (state === 'running' && !prompted && !this.#own) {
+      this.#own = true
+      this.busy = true
+      this.#changed()
+    } else if (state === 'idle' && this.#own) {
+      this.#own = false
+      this.busy = this.#prompts.length > this.#turns
+      this.#push({ kind: 'turn', stopReason: 'end_turn', own: true })
+      this.#next()
+      this.#changed()
+    }
   }
 
   #response(id: string, message: Json): void {
@@ -1303,6 +1372,11 @@ class Agent {
             this.#pushPrompt(this.#prompts[this.#placed] ?? { text: '', images: [], files: [], pictures: [] })
           this.#turns = before
           this.#push({ kind: 'turn', stopReason: 'interrupted' })
+        }
+        // And so did a turn it had begun by itself.
+        if (this.#own) {
+          this.#own = false
+          this.#push({ kind: 'turn', stopReason: 'interrupted', own: true })
         }
         this.busy = false
         // After a restart from the files: a session/load sent next replays history, which is skipped.
@@ -1746,11 +1820,23 @@ export class Agents {
   readonly #naming = new Set<string>()
   readonly #unnamed = new Map<string, number>()
 
-  constructor(host: AgentHost, adapters: Record<string, Adapter>, log: Logger, topics?: TopicMaker) {
+  // Makes the recaps (agent.recap); none without a key. The last made, by agent and count of prompts, each with what
+  // it was made from: the same question asked again while that has not changed costs nothing.
+  readonly #recaps: RecapMaker | undefined
+  readonly #recapped = new Map<string, { from: string; recap: Promise<Recap> }>()
+
+  constructor(
+    host: AgentHost,
+    adapters: Record<string, Adapter>,
+    log: Logger,
+    topics?: TopicMaker,
+    recaps?: RecapMaker,
+  ) {
     this.#host = host
     this.#adapters = adapters
     this.#log = log
     this.#topics = topics
+    this.#recaps = recaps
   }
 
   kinds(): string[] {
@@ -2193,6 +2279,62 @@ export class Agents {
     const agent = this.#live(id)
     await agent.setMode(mode)
     return agent.view()
+  }
+
+  /**
+   * A recap of the agent's last `most` prompts and what it answered them, made by the recaps' model. One made before
+   * is given again while what it was made from is the same. Never made for an agent started without topics: nothing
+   * of its conversation leaves the server.
+   */
+  async recap(id: string, most: number): Promise<Recap> {
+    const agent = this.#find(id)
+    const make = this.#recaps
+    if (make === undefined)
+      throw new AgentError(
+        409,
+        'TERMINALS_RECAP_NO_KEY',
+        'this server makes no recaps: the setting openrouterApiKey of the terminals module is empty',
+      )
+    if (!agent.topics)
+      throw new AgentError(
+        409,
+        'TERMINALS_RECAP_OFF',
+        `agent "${id}" was started without topics: nothing of its conversation is sent to a model`,
+      )
+    await agent.load()
+    const ask = recapAsk(agent.exchanges(most))
+    if (ask.length === 0)
+      throw new AgentError(409, 'TERMINALS_RECAP_EMPTY', `agent "${id}" was sent no prompt yet: nothing to recap`)
+    const key = `${id}:${String(most)}`
+    const from = JSON.stringify(ask)
+    const had = this.#recapped.get(key)
+    if (had?.from === from) return had.recap
+    const recap = make(ask).then(
+      (said) => {
+        if (said === undefined) throw new AgentError(502, 'TERMINALS_RECAP_FAILED', 'the model gave no recap')
+        return { recap: said, prompts: ask.length, at: new Date().toISOString() }
+      },
+      (err: unknown) => {
+        this.#log.warn({ err, agent: id }, "an agent's recap could not be made")
+        // The maker's words name no key (openrouter.ts).
+        throw new AgentError(
+          502,
+          'TERMINALS_RECAP_FAILED',
+          err instanceof Error ? err.message : 'the recap could not be made',
+        )
+      },
+    )
+    // A recap that could not be made is not kept: the next ask tries again.
+    recap.catch(() => {
+      if (this.#recapped.get(key)?.recap === recap) this.#recapped.delete(key)
+    })
+    this.#recapped.delete(key)
+    this.#recapped.set(key, { from, recap })
+    for (const oldest of this.#recapped.keys()) {
+      if (this.#recapped.size <= RECAPS_KEPT) break
+      this.#recapped.delete(oldest)
+    }
+    return recap
   }
 
   /** Gives the agent another name, live or finished; it is kept on its terminal, so a restart finds it. */

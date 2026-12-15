@@ -176,7 +176,10 @@ const AgentView = Type.Object(
     ),
     terminal: Type.String({ description: "herdr-core's terminal the agent runs in." }),
     state: Type.String({ description: 'starting, live or finished.' }),
-    busy: Type.Boolean({ description: 'A turn is on: a prompt sent and not yet answered.' }),
+    busy: Type.Boolean({
+      description:
+        "A turn is on: a prompt sent and not yet answered, or a turn the agent began by itself (Claude Code, on a background task's notification, a scheduled wakeup or another session's message).",
+    }),
     images: Type.Boolean({
       description: 'The agent takes pictures with a prompt (ACP promptCapabilities.image): images of agent.prompt.',
     }),
@@ -536,7 +539,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     {
       schema: {
         description:
-          'An agent and its conversation, from entry `from` on: {kind:"user"|"agent"|"thought", text}, {kind:"tool", id, title, name, tool, status, content, locations, input, images} and {kind:"turn", stopReason} at the end of each turn. A prompt\'s and a tool call\'s pictures are named in images ({mimeType, bytes} each) and fetched with agent.image. A subagent\'s words and calls carry parent: the id of the Agent call that started it (whose entry has subagent: its kind).',
+          'An agent and its conversation, from entry `from` on: {kind:"user"|"agent"|"thought", text}, {kind:"tool", id, title, name, tool, status, content, locations, input, images} and {kind:"turn", stopReason} at the end of each turn, with own: true when the agent began that turn by itself, with no prompt. A prompt\'s and a tool call\'s pictures are named in images ({mimeType, bytes} each) and fetched with agent.image. A subagent\'s words and calls carry parent: the id of the Agent call that started it (whose entry has subagent: its kind).',
         body: Type.Object(
           { agent: AgentId, from: Type.Optional(Type.Integer({ minimum: 0, maximum: 10_000_000 })) },
           { additionalProperties: false, examples: [{ agent: 'a1b2c3d4' }] },
@@ -831,6 +834,57 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     async (request, reply) => {
       try {
         return { agent: await agents.rename(request.body.agent, request.body.name) }
+      } catch (err) {
+        return refuse(reply, err)
+      }
+    },
+  )
+
+  app.post(
+    '/agent.recap',
+    {
+      schema: {
+        description:
+          "A recap of the agent's conversation for the operator who comes back to it: a first line saying what the work is, then points beginning with \"• \" (what was done, what is left, the next step), 3 to 6 lines of plain text in the conversation's language. Made by the topics' model (the settings' topicModel, through OpenRouter) from the last `prompts` prompts the agent was sent, each with the end of what the agent answered; tool calls, thoughts and what was pressed on a form are not sent. Made only when asked, and the last one for an agent and a count of prompts is answered again, with its own `at`, while what it was made from has not changed. 409 TERMINALS_RECAP_NO_KEY when the settings have no openrouterApiKey, TERMINALS_RECAP_OFF for an agent started with topic false, TERMINALS_RECAP_EMPTY for one that was sent no prompt; 502 TERMINALS_RECAP_FAILED, with the reason in the message, when the model could not be asked or gave nothing.",
+        body: Type.Object(
+          {
+            agent: AgentId,
+            prompts: Type.Integer({
+              minimum: 1,
+              maximum: 50,
+              default: 20,
+              description: 'How many of the last prompts to recap.',
+            }),
+          },
+          { additionalProperties: false, examples: [{ agent: 'a1b2c3d4', prompts: 20 }] },
+        ),
+        response: {
+          200: Type.Object(
+            {
+              recap: Type.String({ description: 'The recap: lines separated by a line feed.' }),
+              prompts: Type.Integer({
+                description: 'How many prompts it covers: fewer than asked for in a shorter conversation.',
+              }),
+              at: Type.String({ description: 'When it was made (ISO 8601, UTC).' }),
+            },
+            {
+              examples: [
+                {
+                  recap:
+                    'Review of the payment form before the release\n• The validation of the card number is fixed and tested\n• Left: the error texts in German\n• Next: run the form against the sandbox',
+                  prompts: 12,
+                  at: '2026-12-15T11:20:31.512Z',
+                },
+              ],
+            },
+          ),
+          ...errors,
+        },
+      },
+    },
+    async (request, reply) => {
+      try {
+        return await agents.recap(request.body.agent, request.body.prompts)
       } catch (err) {
         return refuse(reply, err)
       }

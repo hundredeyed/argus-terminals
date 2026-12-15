@@ -18,6 +18,7 @@ import { EXAMPLES } from './examples.ts'
 import { Hc, HcError, isObject } from './hc.ts'
 import { answerOf, methodsOf } from './openrpc.ts'
 import type { Method } from './openrpc.ts'
+import { openrouterRecaps } from './recaps.ts'
 import { attachRoute, attachStream, eventsRoute, eventStream } from './streams.ts'
 import type { Attachment, AttachParams, EventFilter, EventStream } from './streams.ts'
 import { openrouterTopics } from './topics.ts'
@@ -125,19 +126,20 @@ export const settings = Type.Object(
       default: '',
       maxLength: 500,
       description:
-        "An OpenRouter API key, for the topics of the agents' conversations (`topic` of an agent): with it, the first prompt of a conversation and the start of its answer, and later its last prompts, are sent to topicModel. Empty: no topic is made, and nothing of a conversation leaves the server. No environment variable is read for it.",
+        "An OpenRouter API key, for the topics of the agents' conversations (`topic` of an agent) and their recaps (agent.recap). With it, the first prompt of a conversation and the start of its answer, and later its last prompts, are sent to topicModel for the topic; and when a client asks for a recap, the last prompts with the end of each answer. Empty: neither is made, and nothing of a conversation leaves the server. No environment variable is read for it.",
     }),
     topicModel: Type.String({
       default: 'deepseek/deepseek-v4.1-flash',
       minLength: 1,
       maxLength: 200,
-      description: 'The chat model of OpenRouter that names the conversations: a small, cheap one is enough.',
+      description:
+        'The chat model of OpenRouter that names the conversations and writes their recaps: a small, cheap one is enough.',
       examples: ['deepseek/deepseek-v4.1-flash'],
     }),
     zeroDataRetention: Type.Boolean({
       default: true,
       description:
-        'Ask OpenRouter for providers that keep no data and train on none (provider.zdr, data_collection deny). A model no such provider serves then gives no topic.',
+        'Ask OpenRouter for providers that keep no data and train on none (provider.zdr, data_collection deny). A model no such provider serves then gives no topic and no recap.',
     }),
     openrouterUrl: Type.String({
       default: 'https://openrouter.ai/api/v1',
@@ -338,16 +340,23 @@ const terminals: ArgusModule<TerminalsApi, TerminalsSettings> = async (app, conf
       } else app.log.warn({ socket, reason: detail }, 'herdr-core lost; reconnecting')
     },
   })
-  const topics =
+  // The topics and the recaps of the conversations: one key, one model. Without the key neither is made.
+  const model =
     config.openrouterApiKey === ''
       ? undefined
-      : openrouterTopics({
+      : {
           key: config.openrouterApiKey,
           model: config.topicModel,
           url: config.openrouterUrl,
           zdr: config.zeroDataRetention,
-        })
-  const agents = new Agents(hcHost(hc), config.agents, app.log, topics)
+        }
+  const agents = new Agents(
+    hcHost(hc),
+    config.agents,
+    app.log,
+    model && openrouterTopics(model),
+    model && openrouterRecaps(model),
+  )
   app.addHook('onClose', async () => {
     agents.close()
     hc.close()
