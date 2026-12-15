@@ -18,7 +18,7 @@ import { EXAMPLES } from './examples.ts'
 import { Hc, HcError, isObject } from './hc.ts'
 import { answerOf, methodsOf } from './openrpc.ts'
 import type { Method } from './openrpc.ts'
-import { openrouterRecaps } from './recaps.ts'
+import { openrouterRecaps, recapPrompt, recapPromptFile } from './recaps.ts'
 import { attachRoute, attachStream, eventsRoute, eventStream } from './streams.ts'
 import type { Attachment, AttachParams, EventFilter, EventStream } from './streams.ts'
 import { openrouterTopics } from './topics.ts'
@@ -135,6 +135,21 @@ export const settings = Type.Object(
       description:
         'The chat model of OpenRouter that names the conversations and writes their recaps: a small, cheap one is enough.',
       examples: ['deepseek/deepseek-v4.1-flash'],
+    }),
+    recapEvery: Type.Integer({
+      default: 10,
+      minimum: 1,
+      maximum: 1000,
+      description:
+        'How many new prompts an agent must have been sent since its last recap for agent.recap to make a new one; with fewer, the last one is answered again and the model is not asked. 1: a new one whenever anything was sent since.',
+      examples: [10],
+    }),
+    recapPromptFile: Type.String({
+      default: '',
+      maxLength: 1000,
+      description:
+        "The file with what the recaps' model is told to write (plain text, at most 20 000 characters): an absolute path, or one beginning with ~/. Empty: recap-prompt.md in Argus's config folder ($XDG_CONFIG_HOME/argus, or ~/.config/argus). A file that is not there is made from the module's recap-prompt.example.md the first time a recap is asked for; it is the operator's to change, and is read each time a recap is made, so a change needs no restart.",
+      examples: ['~/.config/argus/recap-prompt.md'],
     }),
     zeroDataRetention: Type.Boolean({
       default: true,
@@ -355,7 +370,14 @@ const terminals: ArgusModule<TerminalsApi, TerminalsSettings> = async (app, conf
     config.agents,
     app.log,
     model && openrouterTopics(model),
-    model && openrouterRecaps(model),
+    model &&
+      openrouterRecaps(
+        model,
+        recapPrompt(recapPromptFile(config.recapPromptFile), (file, reason) => {
+          app.log.warn({ file, reason }, "the recap prompt file is not used; the module's example is")
+        }),
+      ),
+    config.recapEvery,
   )
   app.addHook('onClose', async () => {
     agents.close()

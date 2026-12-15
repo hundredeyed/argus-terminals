@@ -8,8 +8,8 @@
 import { createHash, randomBytes } from 'node:crypto'
 
 import { OUT_FILTER, STAMP } from './out-filter.ts'
-import { recapAsk } from './recaps.ts'
-import type { Exchange, Recap, RecapMaker } from './recaps.ts'
+import { recapAsk, recapLabel, recapOf } from './recaps.ts'
+import type { Exchange, KeptRecap, Recap, RecapMaker } from './recaps.ts'
 import type { Attachment } from './streams.ts'
 import { TOPIC_OFF, topicAsk, topicDue, topicLabel, topicOf } from './topics.ts'
 import type { Topic, TopicMaker } from './topics.ts'
@@ -124,8 +124,8 @@ const LABEL_TOPIC = 'argus.topic'
 const TOPIC_RETRY_MS = 5 * 60_000
 // How far back in a turn the tool call in progress is looked for, and how much of its title is said.
 const DOING_ENTRIES = 200
-// How many recaps are kept (one per agent and count of prompts asked for).
-const RECAPS_KEPT = 200
+// The last recap made of the conversation (recaps.ts), so a restarted server does not make it again.
+const LABEL_RECAP = 'argus.recap'
 const DOING_CHARS = 120
 
 /** What an agent waits for a person with, the most pressing first. */
@@ -215,6 +215,7 @@ const labelsOf = (agent: {
   snooze?: { key: string; until?: number } | undefined
   topic?: Topic | undefined
   topics?: boolean
+  recap?: KeptRecap | undefined
 }): Record<string, string> => ({
   [LABEL_ID]: agent.id,
   [LABEL_KIND]: agent.kind,
@@ -226,6 +227,7 @@ const labelsOf = (agent: {
   ...(agent.topics === false
     ? { [LABEL_TOPIC]: TOPIC_OFF }
     : agent.topic !== undefined && { [LABEL_TOPIC]: topicLabel(agent.topic) }),
+  ...(agent.recap !== undefined && { [LABEL_RECAP]: recapLabel(agent.recap) }),
 })
 
 // Variables a terminal may inherit that make an agent act on someone else's session (a Rex pane, a herdr pane, the
@@ -486,6 +488,8 @@ class Agent {
   // The topic of the conversation, and whether one is made for this agent at all.
   topic: Topic | undefined
   readonly topics: boolean
+  // The last recap made of the conversation, answered again till enough new prompts came (Agents.recap).
+  recap: KeptRecap | undefined
   // What `doing` was when the listeners were last told of the agent.
   #doingSaid: string | null = null
   mode: string | undefined
@@ -580,6 +584,7 @@ class Agent {
       snooze?: { key: string; until?: number } | undefined
       topic?: Topic | undefined
       topics?: boolean
+      recap?: KeptRecap | undefined
     },
     // The handler a module registered with serveMcp, if any, when a session opens or a request comes.
     mcp: () => McpHandler | undefined = () => undefined,
@@ -600,6 +605,7 @@ class Agent {
     this.seen = init.seen
     this.snooze = init.snooze
     this.topic = init.topic
+    this.recap = init.recap
     this.topics = init.topics ?? true
     this.#wakeLater()
   }
@@ -1820,10 +1826,11 @@ export class Agents {
   readonly #naming = new Set<string>()
   readonly #unnamed = new Map<string, number>()
 
-  // Makes the recaps (agent.recap); none without a key. The last made, by agent and count of prompts, each with what
-  // it was made from: the same question asked again while that has not changed costs nothing.
+  // Makes the recaps (agent.recap); none without a key. An agent's last one is answered again till this many new
+  // prompts came (kept with the agent, Agent.recap); the ones being made now, by agent, so two asks cost one.
   readonly #recaps: RecapMaker | undefined
-  readonly #recapped = new Map<string, { from: string; recap: Promise<Recap> }>()
+  readonly #recapEvery: number
+  readonly #recapping = new Map<string, Promise<Recap>>()
 
   constructor(
     host: AgentHost,
@@ -1831,12 +1838,14 @@ export class Agents {
     log: Logger,
     topics?: TopicMaker,
     recaps?: RecapMaker,
+    recapEvery = 10,
   ) {
     this.#host = host
     this.#adapters = adapters
     this.#log = log
     this.#topics = topics
     this.#recaps = recaps
+    this.#recapEvery = recapEvery
   }
 
   kinds(): string[] {
@@ -1955,6 +1964,7 @@ export class Agents {
         snooze: snoozeOf(labels[LABEL_SNOOZE]),
         topic: topicOf(labels[LABEL_TOPIC]),
         topics: labels[LABEL_TOPIC] !== TOPIC_OFF,
+        recap: recapOf(labels[LABEL_RECAP]),
       })
       if (agent.state === 'live') live.push(agent)
     }
@@ -2190,6 +2200,7 @@ export class Agents {
       snooze: old.snooze,
       topic: old.topic,
       topics: old.topics,
+      recap: old.recap,
     })
     try {
       await agent.load()
@@ -2222,6 +2233,7 @@ export class Agents {
         ...(agent.seen !== undefined && { [LABEL_SEEN]: String(agent.seen) }),
         [LABEL_SNOOZE]: agent.snooze === undefined ? '' : snoozeLabel(agent.snooze),
         ...(agent.topic !== undefined && { [LABEL_TOPIC]: topicLabel(agent.topic) }),
+        ...(agent.recap !== undefined && { [LABEL_RECAP]: recapLabel(agent.recap) }),
       })
       .catch((err: unknown) => {
         this.#log.warn({ err, agent: agent.id }, "an agent's seen mark could not be kept")
@@ -2282,9 +2294,10 @@ export class Agents {
   }
 
   /**
-   * A recap of the agent's last `most` prompts and what it answered them, made by the recaps' model. One made before
-   * is given again while what it was made from is the same. Never made for an agent started without topics: nothing
-   * of its conversation leaves the server.
+   * A recap of the agent's last `most` prompts and what it answered them, made by the recaps' model. The last one
+   * made is answered again, whatever `most`, till recapEvery new prompts came since: a recap nobody waited for a new
+   * state of costs nothing. Never made for an agent started without topics: nothing of its conversation leaves the
+   * server.
    */
   async recap(id: string, most: number): Promise<Recap> {
     const agent = this.#find(id)
@@ -2302,42 +2315,44 @@ export class Agents {
         `agent "${id}" was started without topics: nothing of its conversation is sent to a model`,
       )
     await agent.load()
-    const ask = recapAsk(agent.exchanges(most))
-    if (ask.length === 0)
+    const count = agent.spoken().prompts.length
+    if (count === 0)
       throw new AgentError(409, 'TERMINALS_RECAP_EMPTY', `agent "${id}" was sent no prompt yet: nothing to recap`)
-    const key = `${id}:${String(most)}`
-    const from = JSON.stringify(ask)
-    const had = this.#recapped.get(key)
-    if (had?.from === from) return had.recap
-    const recap = make(ask).then(
-      (said) => {
-        if (said === undefined) throw new AgentError(502, 'TERMINALS_RECAP_FAILED', 'the model gave no recap')
-        return { recap: said, prompts: ask.length, at: new Date().toISOString() }
-      },
-      (err: unknown) => {
-        this.#log.warn({ err, agent: id }, "an agent's recap could not be made")
-        // The maker's words name no key (openrouter.ts).
-        throw new AgentError(
-          502,
-          'TERMINALS_RECAP_FAILED',
-          err instanceof Error ? err.message : 'the recap could not be made',
-        )
-      },
-    )
-    // A recap that could not be made is not kept: the next ask tries again.
-    recap.catch(() => {
-      if (this.#recapped.get(key)?.recap === recap) this.#recapped.delete(key)
-    })
-    this.#recapped.delete(key)
-    this.#recapped.set(key, { from, recap })
-    for (const oldest of this.#recapped.keys()) {
-      if (this.#recapped.size <= RECAPS_KEPT) break
-      this.#recapped.delete(oldest)
-    }
-    return recap
+    const kept = agent.recap
+    if (kept !== undefined && count - kept.count < this.#recapEvery)
+      return { recap: kept.recap, prompts: kept.prompts, at: kept.at, newer: Math.max(0, count - kept.count) }
+    const going = this.#recapping.get(id)
+    if (going !== undefined) return going
+    const ask = recapAsk(agent.exchanges(most))
+    const making = make(ask)
+      .then(
+        (said) => {
+          if (said === undefined) throw new AgentError(502, 'TERMINALS_RECAP_FAILED', 'the model gave no recap')
+          const made = { recap: said, prompts: ask.length, at: new Date().toISOString() }
+          // Kept with the agent and on its terminal; one that could not be made is not, and the next ask tries again.
+          if (this.#agents.get(id) === agent) {
+            agent.recap = { ...made, count }
+            this.#keep(agent)
+          }
+          return { ...made, newer: 0 }
+        },
+        (err: unknown) => {
+          this.#log.warn({ err, agent: id }, "an agent's recap could not be made")
+          // The maker's words name no key (openrouter.ts).
+          throw new AgentError(
+            502,
+            'TERMINALS_RECAP_FAILED',
+            err instanceof Error ? err.message : 'the recap could not be made',
+          )
+        },
+      )
+      .finally(() => {
+        this.#recapping.delete(id)
+      })
+    this.#recapping.set(id, making)
+    return making
   }
 
-  /** Gives the agent another name, live or finished; it is kept on its terminal, so a restart finds it. */
   async rename(id: string, name: string): Promise<AgentView> {
     const agent = this.#find(id)
     await this.#host.label(agent.terminal, { [LABEL_NAME]: name })

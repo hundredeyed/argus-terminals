@@ -325,18 +325,33 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/
 {
   "recap": "Review of the payment form before the release\n• The validation of the card number is fixed and tested\n• Left: the error texts in German\n• Next: run the form against the sandbox",
   "prompts": 12,
-  "at": "2026-12-15T11:20:31.512Z"
+  "at": "2026-12-15T11:20:31.512Z",
+  "newer": 3
 }
 ```
 
-`recap` is 3 to 6 lines of plain text in the conversation's language: what the work is, then points beginning with
-`• ` (what was done, what is left, the next step). `prompts` (1 to 50, 20 unless given) is how many of the last
-prompts to recap; the answer's `prompts` says how many it covers, fewer in a shorter conversation. The topics' model
-makes it (`topicModel`, with `openrouterApiKey`), from those prompts (the first 800 characters of each) and the end
-of what the agent answered each (its last 700 characters); tool calls, thoughts, pictures, files and what was pressed
-on a form are not sent. It is made only when a client asks, never by the server itself, and the last one for an
-agent and a count of prompts is answered again, with its own `at`, while what it was made from has not changed: the
-same question with nothing new costs nothing. The recaps are kept in memory; a restart of the server forgets them.
+`recap` is 3 to 6 lines of plain text in the conversation's language: what the session is about, in plain words,
+then points beginning with `• ` (what is done, what is being done, what waits for the operator, what comes next).
+`prompts` (1 to 50, 20 unless given) is how many of the last prompts to recap; the answer's `prompts` says how many
+it covers, fewer in a shorter conversation. The topics' model makes it (`topicModel`, with `openrouterApiKey`), from
+those prompts (the first 800 characters of each) and the end of what the agent answered each (its last 700
+characters); tool calls, thoughts, pictures, files and what was pressed on a form are not sent.
+
+It is made only when a client asks, never by the server itself, and not at every ask (0.2.27): an agent's last
+recap is answered again, with its own `at` and `prompts`, till the agent was sent `recapEvery` new prompts (10
+unless set) since it was made. `newer` says how many came since: 0 for a recap made now. So a click on a
+conversation that hardly moved costs nothing, and the recap shown may be up to nine prompts behind. The kept one is
+answered whatever `prompts` asks; a new one is made of as many as asked for. It is kept on the agent's terminal (the
+label `argus.recap`), so a restarted server answers it too, and a resumed agent keeps it.
+
+What the model is told to write is the operator's to say, so it is neither in the code nor in the module's
+repository: it is a file of the server's configuration, `recap-prompt.md` in Argus's config folder
+(`~/.config/argus/recap-prompt.md`, or under `$XDG_CONFIG_HOME`), or the file the setting `recapPromptFile` names.
+The module brings an example, `recap-prompt.example.md`, and makes the file from it the first time a recap is asked
+for and the file is not there; from then on the file is the operator's, and no update touches it. It is plain text.
+It is read each time a recap is made, so a change needs no restart; it shows in the next recap that is made, not in
+a kept one.
+
 Refusals: 404 `TERMINALS_AGENT_NOT_FOUND`; 409 `TERMINALS_RECAP_NO_KEY` when the settings have no
 `openrouterApiKey`, `TERMINALS_RECAP_OFF` for an agent started with `"topic": false`, `TERMINALS_RECAP_EMPTY` for
 one that was sent no prompt yet; 502 `TERMINALS_RECAP_FAILED`, with the reason in `message`, when the model could
@@ -729,6 +744,14 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
 - `topicModel`: the chat model that names the conversations and writes their recaps,
   `deepseek/deepseek-v4.1-flash` unless set: a small, cheap one is enough (a topic costs a few hundred tokens, a
   recap of 20 prompts some ten thousand).
+- `recapEvery`: how many new prompts an agent must have been sent since its last recap for `agent.recap` to make a
+  new one, 10 unless set. With fewer, the last one is answered again and the model is not asked. `1`: a new one
+  whenever anything was sent since.
+- `recapPromptFile`: the file with what the recaps' model is told to write: an absolute path, or one beginning
+  with `~/`; plain text, at most 20 000 characters. Empty (the default): `recap-prompt.md` in Argus's config folder
+  (`$XDG_CONFIG_HOME/argus`, or `~/.config/argus`). A file that is not there is made from the module's
+  `recap-prompt.example.md`. One that cannot be used (empty, longer, not readable, or not there and not made) leaves
+  the example's words in use, and the log says so (`the recap prompt file is not used`, with the `reason`).
 - `zeroDataRetention`: `true` unless set: OpenRouter is asked for providers that keep no data and train on none
   (`provider.zdr`, `data_collection: deny`). A model no such provider serves then gives no topic and no recap; the
   log says so (`an agent's topic could not be made`, `an agent's recap could not be made`).
@@ -879,7 +902,9 @@ agents in hvm workspaces and on other machines included; only one started with `
 And when a client asks for a recap (`agent.recap`), the last prompts of that one conversation (20 unless the client
 says another count, at most 50; 800 characters each) with the last 700 characters of what the agent answered each:
 more of a conversation than a topic takes, and the agent's own words, which may quote what it read. An agent started
-with `"topic": false` gets no recap either.
+with `"topic": false` gets no recap either. The recap prompt file (`recapPromptFile`) is read by the server and sent to
+the model as its instructions: whoever can write that file decides what the model is told about those conversations.
+The server makes that file, and its folder, when it is not there, and never writes over one that is.
 Pictures and files of a prompt are not sent, nor tool calls. `zeroDataRetention` narrows the providers to those
 that say they keep nothing; it is their word. The key is sent in one header and is in no log, error or answer.
 

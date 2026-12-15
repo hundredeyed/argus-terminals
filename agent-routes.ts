@@ -845,7 +845,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     {
       schema: {
         description:
-          "A recap of the agent's conversation for the operator who comes back to it: a first line saying what the work is, then points beginning with \"• \" (what was done, what is left, the next step), 3 to 6 lines of plain text in the conversation's language. Made by the topics' model (the settings' topicModel, through OpenRouter) from the last `prompts` prompts the agent was sent, each with the end of what the agent answered; tool calls, thoughts and what was pressed on a form are not sent. Made only when asked, and the last one for an agent and a count of prompts is answered again, with its own `at`, while what it was made from has not changed. 409 TERMINALS_RECAP_NO_KEY when the settings have no openrouterApiKey, TERMINALS_RECAP_OFF for an agent started with topic false, TERMINALS_RECAP_EMPTY for one that was sent no prompt; 502 TERMINALS_RECAP_FAILED, with the reason in the message, when the model could not be asked or gave nothing.",
+          "A recap of the agent's conversation for the operator who comes back to it: a first line saying what the work is, then points beginning with \"• \" (what was done, what is left, the next step), 3 to 6 lines of plain text in the conversation's language. Made by the topics' model (the settings' topicModel, through OpenRouter) from the last `prompts` prompts the agent was sent, each with the end of what the agent answered; tool calls, thoughts and what was pressed on a form are not sent. What the model is told to write is a file of the server's configuration (the settings' recapPromptFile), made from the module's example when it is not there. Made only when asked, and not at every ask: the agent's last one is answered again, with its own `at` and `prompts` whatever `prompts` asks now, till the agent was sent recapEvery (a setting, 10) new prompts since it was made; `newer` says how many came. It is kept on the agent's terminal, so a restarted server answers it too. 409 TERMINALS_RECAP_NO_KEY when the settings have no openrouterApiKey, TERMINALS_RECAP_OFF for an agent started with topic false, TERMINALS_RECAP_EMPTY for one that was sent no prompt; 502 TERMINALS_RECAP_FAILED, with the reason in the message, when the model could not be asked or gave nothing.",
         body: Type.Object(
           {
             agent: AgentId,
@@ -853,7 +853,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
               minimum: 1,
               maximum: 50,
               default: 20,
-              description: 'How many of the last prompts to recap.',
+              description: 'How many of the last prompts to recap, when a new recap is made.',
             }),
           },
           { additionalProperties: false, examples: [{ agent: 'a1b2c3d4', prompts: 20 }] },
@@ -866,6 +866,10 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
                 description: 'How many prompts it covers: fewer than asked for in a shorter conversation.',
               }),
               at: Type.String({ description: 'When it was made (ISO 8601, UTC).' }),
+              newer: Type.Integer({
+                description:
+                  'How many prompts the agent was sent after it was made: 0 for one made now or with nothing new since.',
+              }),
             },
             {
               examples: [
@@ -874,6 +878,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
                     'Review of the payment form before the release\n• The validation of the card number is fixed and tested\n• Left: the error texts in German\n• Next: run the form against the sandbox',
                   prompts: 12,
                   at: '2026-12-15T11:20:31.512Z',
+                  newer: 3,
                 },
               ],
             },

@@ -150,14 +150,14 @@ afterEach(() => {
 function setup(): {
   host: ReturnType<typeof localHost>
   root: string
-  agents: (topics?: TopicMaker, recaps?: RecapMaker) => Agents
+  agents: (topics?: TopicMaker, recaps?: RecapMaker, recapEvery?: number) => Agents
 } {
   fs.mkdirSync(TMP, { recursive: true })
   const root = fs.mkdtempSync(path.join(TMP, 'agents-'))
   const host = localHost(root)
   hosts.add(host)
   // A new Agents over the same host is what a restarted server is.
-  const agents = (topics?: TopicMaker, recaps?: RecapMaker) => {
+  const agents = (topics?: TopicMaker, recaps?: RecapMaker, recapEvery?: number) => {
     const made = new Agents(
       host,
       {
@@ -168,6 +168,7 @@ function setup(): {
       quiet,
       topics,
       recaps,
+      recapEvery,
     )
     managers.add(made)
     return made
@@ -1389,7 +1390,7 @@ const refused = (code: string, status: number) => (err: AgentError) => {
   return true
 }
 
-test('a recap is made from the last prompts and their answers when asked, and once while nothing new was said', async () => {
+test('a recap is made when asked, and again only after enough new prompts; a restarted server answers the kept one', async () => {
   const { root, agents } = setup()
   const asks: Exchange[][] = []
   let answer: string | undefined | Error = 'Echoes\n• two prompts echoed'
@@ -1398,47 +1399,26 @@ test('a recap is made from the last prompts and their answers when asked, and on
     if (answer instanceof Error) throw answer
     return answer
   }
-  const manager = agents(undefined, maker)
+  // A new recap after three new prompts.
+  const manager = agents(undefined, maker, 3)
   await assert.rejects(manager.recap('a00000000', 20), refused('TERMINALS_AGENT_NOT_FOUND', 404))
   const started = await manager.start({ kind: 'fake', cwd: root })
   await assert.rejects(manager.recap(started.id, 20), refused('TERMINALS_RECAP_EMPTY', 409))
-  await manager.prompt(started.id, 'hello')
-  await until(async () => (await lastTurn(manager, started.id)) === 'end_turn', 'the turn ended')
+  let turns = 0
+  const say = async (words: string) => {
+    await manager.prompt(started.id, words)
+    turns += 1
+    await until(
+      async () => (await entriesOf(manager, started.id)).filter((e) => e.kind === 'turn').length === turns,
+      `turn ${String(turns)} ended`,
+    )
+  }
+  await say('hello')
   // What was pressed on a form is no prompt of a person.
-  await manager.prompt(started.id, '```a2ui-action\n{}\n```')
-  await until(
-    async () => (await entriesOf(manager, started.id)).filter((e) => e.kind === 'turn').length === 2,
-    'the second turn ended',
-  )
-  await manager.prompt(started.id, 'again')
-  await until(
-    async () => (await entriesOf(manager, started.id)).filter((e) => e.kind === 'turn').length === 3,
-    'the third turn ended',
-  )
+  await say('```a2ui-action\n{}\n```')
+  await say('again')
 
-  const first = await manager.recap(started.id, 20)
-  assert.equal(first.recap, 'Echoes\n• two prompts echoed')
-  assert.equal(first.prompts, 2)
-  assert.match(first.at, ISO)
-  assert.equal(asks.length, 1)
-  const [one, two, ...rest] = asks.at(0) ?? []
-  assert.deepEqual([one?.prompt, two?.prompt, rest.length], ['hello', 'again', 0])
-  assert.match(one?.answer ?? '', /^echo: hello\n/)
-  assert.equal(two?.answer, 'echo: again')
-
-  // Asked again with nothing new: the same recap, and the model is not asked. Another count is another recap.
-  assert.deepEqual(await manager.recap(started.id, 20), first)
-  assert.equal(asks.length, 1)
-  assert.equal((await manager.recap(started.id, 1)).prompts, 1)
-  assert.equal(asks.length, 2)
-  assert.deepEqual(asks[1], [{ prompt: 'again', answer: 'echo: again' }])
-
-  // A new prompt, and the recap is made again; a model that fails is said, and asked again the next time.
-  await manager.prompt(started.id, 'more')
-  await until(
-    async () => (await entriesOf(manager, started.id)).filter((e) => e.kind === 'turn').length === 4,
-    'the fourth turn ended',
-  )
+  // A model that fails is said, and nothing is kept: the next ask tries again.
   answer = new Error('OpenRouter answered 500: down')
   await assert.rejects(manager.recap(started.id, 20), (err: AgentError) => {
     assert.equal(err.message, 'OpenRouter answered 500: down')
@@ -1446,17 +1426,56 @@ test('a recap is made from the last prompts and their answers when asked, and on
   })
   answer = undefined
   await assert.rejects(manager.recap(started.id, 20), refused('TERMINALS_RECAP_FAILED', 502))
-  answer = 'Echoes\n• three prompts echoed'
-  const later = await manager.recap(started.id, 20)
-  assert.equal(later.prompts, 3)
-  assert.equal(asks.length, 5)
+  assert.equal(asks.length, 2)
+
+  answer = 'Echoes\n• two prompts echoed'
+  // Two asks at once are one recap.
+  const [first, same] = await Promise.all([manager.recap(started.id, 20), manager.recap(started.id, 20)])
+  assert.deepEqual(same, first)
+  assert.equal(first.recap, 'Echoes\n• two prompts echoed')
+  assert.deepEqual([first.prompts, first.newer], [2, 0])
+  assert.match(first.at, ISO)
+  assert.equal(asks.length, 3)
+  const [one, two, ...rest] = asks.at(-1) ?? []
+  assert.deepEqual([one?.prompt, two?.prompt, rest.length], ['hello', 'again', 0])
+  assert.match(one?.answer ?? '', /^echo: hello\n/)
+  assert.equal(two?.answer, 'echo: again')
+
+  // Asked again with nothing new, or for another count of prompts: the kept one, and the model is not asked.
+  assert.deepEqual(await manager.recap(started.id, 20), first)
+  assert.deepEqual(await manager.recap(started.id, 1), first)
+  // Two new prompts are not enough, a form pressed is none: still the kept one, which says how many came since.
+  answer = 'Echoes\n• five prompts echoed'
+  await say('more')
+  await say('```a2ui-action\n{}\n```')
+  await say('and more')
+  assert.deepEqual(await manager.recap(started.id, 20), { ...first, newer: 2 })
+  assert.equal(asks.length, 3)
+
+  // A restarted server has the recap from the agent's terminal, and does not ask the model either.
+  const restarted = agents(undefined, maker, 3)
+  await restarted.recover()
+  assert.deepEqual(await restarted.recap(started.id, 20), { ...first, newer: 2 })
+  assert.equal(asks.length, 3)
+
+  // The third new prompt, and the next ask makes a new recap, of as many prompts as asked for.
+  await say('and yet more')
+  const later = await manager.recap(started.id, 4)
+  assert.deepEqual([later.recap, later.prompts, later.newer], ['Echoes\n• five prompts echoed', 4, 0])
+  assert.equal(asks.length, 4)
+  assert.deepEqual(
+    asks.at(-1)?.map((each) => each.prompt),
+    ['again', 'more', 'and more', 'and yet more'],
+  )
+  assert.deepEqual(await manager.recap(started.id, 20), later)
+  assert.equal(asks.length, 4)
 
   // Nothing of an agent started without topics is sent to a model; and without a maker (no key) no recap is made.
   const silent = await manager.start({ kind: 'fake', cwd: root, topic: false })
   await manager.prompt(silent.id, 'hello')
   await until(async () => (await lastTurn(manager, silent.id)) === 'end_turn', 'the turn ended')
   await assert.rejects(manager.recap(silent.id, 20), refused('TERMINALS_RECAP_OFF', 409))
-  assert.equal(asks.length, 5)
+  assert.equal(asks.length, 4)
   const plain = agents()
   await plain.recover()
   await assert.rejects(plain.recap(started.id, 20), refused('TERMINALS_RECAP_NO_KEY', 409))
