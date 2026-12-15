@@ -92,6 +92,34 @@ export const settings = Type.Object(
                 'The mode its agents are put in once the session is open, when agent.start names none: one the agent offers (how much it may do without asking). A start whose agent cannot be put in it fails, and the agent is ended.',
             }),
           ),
+          models: Type.Optional(
+            Type.Array(
+              Type.Object(
+                {
+                  value: Type.String({
+                    minLength: 1,
+                    maxLength: 200,
+                    description: 'What the agent takes for its model setting: a model id.',
+                    examples: ['claude-mythos-5-2'],
+                  }),
+                  name: Type.Optional(
+                    Type.String({
+                      minLength: 1,
+                      maxLength: 100,
+                      description: 'How a client shows it; without it, the value.',
+                    }),
+                  ),
+                  description: Type.Optional(Type.String({ maxLength: 300 })),
+                },
+                { additionalProperties: false },
+              ),
+              {
+                maxItems: 50,
+                description:
+                  "Models its agents can be put on that the agent may not list itself: added to the choices of the agent's model setting (options of agent.list), after the agent's own. For a model the account has and the agent does not offer: Claude Code under a token of `claude setup-token` lists only its short names. The agent still decides whether it takes the value.",
+              },
+            ),
+          ),
         },
         { additionalProperties: false },
       ),

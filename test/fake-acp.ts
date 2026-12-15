@@ -14,6 +14,10 @@
 //   mcp         calls the tool echo of the client's MCP server over ACP (mcp/message) and says what came back, or
 //               "no mcp" when the session was opened without one
 // With FAKE_ACP_MCP=1 it takes MCP servers over ACP (mcpCapabilities.acp).
+//   background  answers as otherwise and leaves a task in the background, as Claude Code says it: its start (which
+//               names a tool call) and the list with it, then, a moment after the turn's end, the list without it
+//               and a turn of its own; "background kept" leaves the task running, and "start first" sends the
+//               start before the list
 //   unasked     answers as otherwise, and a moment after the turn's end says "on my own", with no prompt
 //   otherwise   answers "echo: <prompt>" in two pieces, an image in the prompt written as [<its mimeType>] and a file
 //               as [<its uri>: <its text, or its bytes' count>]
@@ -126,6 +130,20 @@ function stateIs(sessionId: string, state: string): void {
   send({
     method: '_claude/sdkMessage',
     params: { sessionId, message: { type: 'system', subtype: 'session_state_changed', state } },
+  })
+}
+function tasksAre(sessionId: string, tasks: Json[]): void {
+  if (!states) return
+  send({
+    method: '_claude/sdkMessage',
+    params: { sessionId, message: { type: 'system', subtype: 'background_tasks_changed', tasks } },
+  })
+}
+function taskStarted(sessionId: string, task: Json): void {
+  if (!states) return
+  send({
+    method: '_claude/sdkMessage',
+    params: { sessionId, message: { type: 'system', subtype: 'task_started', is_backgrounded: true, ...task } },
   })
 }
 const statesOf = (params: Json): boolean =>
@@ -338,6 +356,13 @@ async function prompt(id: unknown, sessionId: string, text: string): Promise<voi
     send({ id, result: { stopReason: 'end_turn' } })
     return
   }
+  if (text.includes('background')) {
+    const task = { task_id: 'b1', run_id: 'r1', task_type: 'local_bash', description: 'Sleep, then say so' }
+    // The start before the list or after it: Claude Code sends them together, the list first.
+    if (text.includes('start first')) taskStarted(sessionId, { ...task, tool_use_id: 'toolu_bg' })
+    tasksAre(sessionId, [task])
+    if (!text.includes('start first')) taskStarted(sessionId, { ...task, tool_use_id: 'toolu_bg' })
+  }
   chunk(sessionId, 'echo: ')
   chunk(sessionId, text)
   update(sessionId, { sessionUpdate: 'usage_update', used: 10, size: 1000 })
@@ -355,6 +380,15 @@ async function prompt(id: unknown, sessionId: string, text: string): Promise<voi
         stateIs(sessionId, 'idle')
       }, 400)
     }, 100)
+  }
+  // A task left in the background, which ends a moment later: Claude Code then begins a turn by itself.
+  if (text.includes('background') && !text.includes('kept')) {
+    setTimeout(() => {
+      tasksAre(sessionId, [])
+      stateIs(sessionId, 'running')
+      chunk(sessionId, 'the task ended')
+      stateIs(sessionId, 'idle')
+    }, 500)
   }
   // Words of its own after the turn, with no prompt: as Claude Code writes when it begins a turn by itself.
   if (text.includes('unasked')) {

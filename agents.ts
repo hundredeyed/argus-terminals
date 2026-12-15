@@ -39,6 +39,15 @@ export interface Adapter {
   mode?: string
   // The hvm.yaml, on the agent's machine, a workspace of its own is made from for an agent started fresh.
   spec?: string
+  // Models its agents can be put on that the agent may not list itself: added to the choices of its model setting.
+  models?: ModelChoice[]
+}
+
+/** A model the operator named for a kind (the kind's `models`): a value the agent takes for its model setting. */
+export interface ModelChoice {
+  value: string
+  name?: string
+  description?: string
 }
 
 /** Where and how a kind's agents run, as agent.list tells a client: what its form starts from. */
@@ -387,6 +396,8 @@ export interface AgentView {
   commands: Command[]
   // The subagents at work while a turn is on: their Agent calls not yet done.
   subagents: Subagent[]
+  // What the agent left running in the background, turn or no turn: commands, monitors, subagents (see #tasksChanged).
+  background: Background[]
   plan?: unknown[]
   usage?: Json
   pending: Permission[]
@@ -409,6 +420,17 @@ interface Subagent {
   type: string
   title: string
   status: string
+}
+
+/** Something the agent left running in the background, as Claude Code names it. */
+interface Background {
+  id: string
+  // local_bash (a command), local_agent (a subagent), ... as Claude Code says it.
+  type: string
+  title: string
+  // The tool call that started it, when the agent said which.
+  call?: string
+  since: string
 }
 
 interface Command {
@@ -435,8 +457,16 @@ interface Logger {
 
 // What Claude's adapter sends a client that asked for Claude Code's own messages (open()): one of them each.
 const SDK_MESSAGE = '_claude/sdkMessage'
-// The ones asked for: the session's state, `running` and `idle`.
-const SDK_MESSAGES = [{ type: 'system', subtype: 'session_state_changed' }]
+// The ones asked for: the session's state, `running` and `idle`; what runs in the background, the whole list each time
+// it changes; and each such task's start, which names the tool call it came from.
+const SDK_MESSAGES = [
+  { type: 'system', subtype: 'session_state_changed' },
+  { type: 'system', subtype: 'background_tasks_changed' },
+  { type: 'system', subtype: 'task_started' },
+]
+// The most background tasks kept of one agent, and the most characters of a task's title.
+const BACKGROUND_MOST = 50
+const BACKGROUND_TITLE = 300
 // The request that puts a prompt into the running turn (Claude's adapter says it takes it in initialize, _meta.steering).
 const STEERING = '_session/steering'
 
@@ -495,6 +525,11 @@ class Agent {
   mode: string | undefined
   modes: AgentView['modes'] = []
   options: unknown[] = []
+  // The models the operator named for the agent's kind (Adapter.models).
+  models: ModelChoice[] = []
+  // What runs in the background, as the agent last said, and the tool call each task came from.
+  #background: Background[] = []
+  readonly #taskCalls = new Map<string, string>()
   commands: Command[] = []
   plan: unknown[] | undefined
   usage: Json | undefined
@@ -714,9 +749,10 @@ class Agent {
       ...(this.title !== undefined && { title: this.title }),
       ...(this.mode !== undefined && { mode: this.mode }),
       modes: this.modes,
-      options: this.options,
+      options: withModels(this.options, this.models),
       commands: this.commands,
       subagents: this.#subagents(),
+      background: this.state === 'finished' ? [] : this.#background,
       ...(this.plan !== undefined && { plan: this.plan }),
       ...(this.usage !== undefined && { usage: this.usage }),
       pending: [...this.pending.values()],
@@ -976,6 +1012,8 @@ class Agent {
   #finished(reason: string): void {
     this.state = 'finished'
     this.busy = false
+    this.#background = []
+    this.#taskCalls.clear()
     this.#held = []
     this.pending.clear()
     this.questions.clear()
@@ -1312,9 +1350,56 @@ class Agent {
       this.#withdrawn(idOf({ id: message.params.requestId }))
     else if (method === SDK_MESSAGE && isJson(message.params) && isJson(message.params.message)) {
       const { type, subtype, state } = message.params.message
-      if (this.#skipUntil === undefined && type === 'system' && subtype === 'session_state_changed')
-        this.#stateChanged(text(state))
+      if (this.#skipUntil !== undefined || type !== 'system') return
+      if (subtype === 'session_state_changed') this.#stateChanged(text(state))
+      else if (subtype === 'background_tasks_changed') this.#tasksChanged(message.params.message.tasks)
+      else if (subtype === 'task_started') this.#taskStarted(message.params.message)
     }
+  }
+
+  // Claude Code says what it has running in the background each time that changes, the whole list (asked for in
+  // open()): a command started with run_in_background, a monitor, a subagent in the background. Such work goes on
+  // after the turn ended, and the agent is not busy then: this list is the one sign that it is not resting. When a
+  // task ends Claude Code begins a turn by itself (see #stateChanged). Read again from the files, the same lines give
+  // the same; a new run of the agent's program begins with none (see `initialize` in #response).
+  #tasksChanged(tasks: unknown): void {
+    if (!Array.isArray(tasks)) return
+    const before = new Map(this.#background.map((task) => [task.id, task]))
+    const since = this.#at ?? new Date().toISOString()
+    this.#background = tasks.slice(0, BACKGROUND_MOST).flatMap((task): Background[] => {
+      const id = isJson(task) ? text(task.task_id) : undefined
+      if (!isJson(task) || id === undefined) return []
+      const call = this.#taskCalls.get(id)
+      return [
+        {
+          id,
+          type: text(task.task_type) ?? 'task',
+          title: (text(task.description) ?? '').slice(0, BACKGROUND_TITLE),
+          ...(call !== undefined && { call }),
+          since: before.get(id)?.since ?? since,
+        },
+      ]
+    })
+    for (const id of this.#taskCalls.keys())
+      if (!this.#background.some((task) => task.id === id)) this.#taskCalls.delete(id)
+    this.#changed()
+  }
+
+  // A background task's start names the tool call it came from; it comes just after the list that first has the task.
+  #taskStarted(message: Json): void {
+    const id = text(message.task_id)
+    const call = text(message.tool_use_id)
+    if (id === undefined || call === undefined) return
+    const task = this.#background.find((one) => one.id === id)
+    if (task === undefined) {
+      // Before its list: kept for it. A task that is never listed is forgotten with the next list.
+      if (this.#taskCalls.size < BACKGROUND_MOST) this.#taskCalls.set(id, call)
+      return
+    }
+    if (task.call === call) return
+    this.#taskCalls.set(id, call)
+    this.#background = this.#background.map((one) => (one.id === id ? { ...one, call } : one))
+    this.#changed()
   }
 
   // Claude Code says when its session begins to work and when it rests (asked for in open()). A turn a prompt began
@@ -1357,6 +1442,9 @@ class Agent {
         this.pending.clear()
         this.questions.clear()
         this.#owed.clear()
+        // What the run before left in the background ended with it.
+        this.#background = []
+        this.#taskCalls.clear()
         const capabilities = isJson(result) && isJson(result.agentCapabilities) ? result.agentCapabilities : {}
         const prompts = isJson(capabilities.promptCapabilities) ? capabilities.promptCapabilities : {}
         this.images = prompts.image === true
@@ -1695,6 +1783,36 @@ function claudeMeta(update: Json): Json {
 const parentOf = (update: Json): string | undefined => text(claudeMeta(update).parentToolUseId)
 const toolNameOf = (update: Json): string | undefined => text(claudeMeta(update).toolName)
 
+// The agent's settings with the kind's own models added to the choices of its model setting (the one of category or id
+// `model`): the ones the agent does not list itself, after its own. A grouped list gets them as a group of their own.
+// The agent still decides whether it takes such a value (agent.option).
+function withModels(options: unknown[], models: ModelChoice[]): unknown[] {
+  if (models.length === 0) return options
+  return options.map((option) => {
+    if (!isJson(option) || (option.category !== 'model' && option.id !== 'model')) return option
+    if (option.type !== 'select' || !Array.isArray(option.options)) return option
+    const choices: unknown[] = option.options
+    const grouped = choices.some((choice) => isJson(choice) && Array.isArray(choice.options))
+    const listed = new Set(
+      choices
+        .flatMap((choice): unknown[] => (isJson(choice) && Array.isArray(choice.options) ? choice.options : [choice]))
+        .flatMap((choice) => (isJson(choice) && typeof choice.value === 'string' ? [choice.value] : [])),
+    )
+    const more = models
+      .filter((model) => !listed.has(model.value))
+      .map((model) => ({
+        value: model.value,
+        name: model.name ?? model.value,
+        ...(model.description !== undefined && { description: model.description }),
+      }))
+    if (more.length === 0) return option
+    return {
+      ...option,
+      options: grouped ? [...choices, { group: 'argus', name: 'More', options: more }] : [...choices, ...more],
+    }
+  })
+}
+
 // An Agent (Task) call starts a subagent: its kind, from the call's input.
 function subagentOf(name: string | undefined, input: unknown): string | undefined {
   if (name !== 'Agent' && name !== 'Task') return undefined
@@ -1856,7 +1974,7 @@ export class Agents {
   places(): Record<string, Place> {
     const places: Record<string, Place> = {}
     for (const [kind, adapter] of Object.entries(this.#adapters)) {
-      if (Object.keys(adapter).every((key) => key === 'argv' || key === 'env')) continue
+      if (Object.keys(adapter).every((key) => key === 'argv' || key === 'env' || key === 'models')) continue
       places[kind] = {
         ...(adapter.workspace !== undefined && { workspace: adapter.workspace }),
         ...(adapter.cwd !== undefined && { cwd: adapter.cwd }),
@@ -1931,6 +2049,7 @@ export class Agents {
 
   #make(init: ConstructorParameters<typeof Agent>[3]): Agent {
     const agent = new Agent(this.#host, this.#emit, this.#log, init, () => this.#mcp)
+    agent.models = this.#adapters[agent.kind]?.models ?? []
     this.#agents.set(agent.id, agent)
     return agent
   }

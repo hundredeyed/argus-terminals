@@ -548,6 +548,9 @@ test('a search finds entries in every conversation, finished ones too, with the 
 const current = (view: { options: unknown[] }, id: string) =>
   (view.options as { id: string; currentValue: unknown }[]).find((o) => o.id === id)?.currentValue
 
+const choices = (view: { options: unknown[] }) =>
+  (view.options as { id: string; options: unknown[] }[]).find((o) => o.id === 'model')?.options
+
 test('settings: options given at the start are set, and agent.option changes one', async () => {
   const { root, agents } = setup()
   const manager = agents()
@@ -557,6 +560,96 @@ test('settings: options given at the start are set, and agent.option changes one
   const changed = await manager.option(started.id, 'effort', 'max')
   assert.equal(current(changed, 'effort'), 'max')
   await assert.rejects(manager.option(started.id, 'nope', 'x'), { code: 'TERMINALS_AGENT_ERROR' })
+})
+
+test("settings: a kind's own models are added to the choices of the model setting, and the agent takes one", async () => {
+  const { host, root } = setup()
+  const manager = new Agents(
+    host,
+    {
+      fake: { argv: [process.execPath, FAKE] },
+      more: {
+        argv: [process.execPath, FAKE],
+        models: [
+          { value: 'opus' },
+          { value: 'big-one', name: 'Big one', description: 'The largest' },
+          { value: 'plain-id' },
+        ],
+      },
+    },
+    quiet,
+  )
+  managers.add(manager)
+  // Models are no place of a kind.
+  assert.deepEqual(manager.places(), {})
+  const own = [
+    { value: 'default', name: 'Default' },
+    { value: 'opus', name: 'Opus' },
+    { value: 'sonnet', name: 'Sonnet' },
+  ]
+  const started = await manager.start({ kind: 'more', cwd: root })
+  // After the agent's own, one it lists already not twice, a name of its own or the value.
+  const all = [
+    ...own,
+    { value: 'big-one', name: 'Big one', description: 'The largest' },
+    { value: 'plain-id', name: 'plain-id' },
+  ]
+  assert.deepEqual(choices(started), all)
+  const changed = await manager.option(started.id, 'model', 'big-one')
+  assert.equal(current(changed, 'model'), 'big-one')
+  assert.deepEqual(choices(changed), all)
+  // The other settings are as the agent gave them, and a kind without models has the agent's list.
+  assert.equal(current(changed, 'effort'), 'high')
+  assert.deepEqual(choices(await manager.start({ kind: 'fake', cwd: root })), own)
+})
+
+test('what an agent left in the background shows while it is not busy, till the task ends; the files give the same', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'fake', cwd: root })
+  assert.deepEqual((await manager.get(id)).agent.background, [])
+  const seen: number[] = []
+  manager.subscribe((event) => {
+    if (event.type === 'agent' && event.agent.id === id && seen.at(-1) !== event.agent.background.length)
+      seen.push(event.agent.background.length)
+  })
+  // A task that stays: the turn ends, the agent is not busy, and the task is there with the call it came from.
+  await manager.prompt(id, 'background kept')
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the turn ended')
+  const { agent } = await manager.get(id)
+  assert.equal(agent.busy, false)
+  const [task] = agent.background
+  assert.deepEqual(agent.background, [
+    { id: 'b1', type: 'local_bash', title: 'Sleep, then say so', call: 'toolu_bg', since: task?.since },
+  ])
+  assert.ok(!Number.isNaN(Date.parse(task?.since ?? '')))
+  assert.deepEqual(seen, [0, 1])
+
+  // A restart of the server reads the same from the files, with the time it was first seen.
+  const again = agents()
+  await again.recover()
+  assert.deepEqual((await again.get(id)).agent.background, agent.background)
+
+  // The start may come before the list; and when the task ends the list is empty and the agent begins a turn by itself.
+  await again.prompt(id, 'background start first')
+  await until(async () => (await lastTurn(again, id)) === 'end_turn', 'the second turn ended')
+  assert.deepEqual(
+    (await again.get(id)).agent.background.map((one) => [one.id, one.call, one.since]),
+    [['b1', 'toolu_bg', task?.since]],
+  )
+  await until(async () => (await again.get(id)).agent.background.length === 0, 'the task ended')
+  await until(async () => said((await entriesOf(again, id)).at(-2)) === 'the task ended', 'the agent said so by itself')
+
+  // An agent that ends takes its tasks with it, and the next run of its program begins with none.
+  await again.prompt(id, 'background kept, once more')
+  await until(async () => (await again.get(id)).agent.background.length === 1, 'a task is there again')
+  await again.kill(id)
+  await until(async () => (await again.get(id)).agent.state === 'finished', 'the agent ended')
+  assert.deepEqual((await again.get(id)).agent.background, [])
+  assert.deepEqual((await again.resume(id)).background, [])
+  const third = agents()
+  await third.recover()
+  assert.deepEqual((await third.get(id)).agent.background, [])
 })
 
 test("an agent's name is free: its terminal gets the nearest name herdr-core takes, the agent keeps its own", async () => {

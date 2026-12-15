@@ -221,7 +221,7 @@ curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/
   "modes": [{ "id": "default", "name": "Default" }, { "id": "acceptEdits", "name": "Accept Edits" }],
   "options": [{ "id": "effort", "name": "Effort", "type": "select", "currentValue": "high",
     "options": [{ "value": "low", "name": "Low" }, { "value": "high", "name": "High" }] }],
-  "commands": [], "subagents": [], "pending": [], "entries": 0, "updated": 1795500000000 } }
+  "commands": [], "subagents": [], "background": [], "pending": [], "entries": 0, "updated": 1795500000000 } }
 ```
 
 Send a prompt; the answer is at once, while the turn runs (`busy: true`). A second prompt during a turn is taken into
@@ -237,12 +237,12 @@ curl -s -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/
 Follow it on `ws://127.0.0.1:7700/api/terminals/agent.events` (the token as a header or as the subprotocol
 `argus-token.<token>`, as for the attach), `?agent=a1b2c3d4` for one agent. First `{"agents":[...]}`, then:
 
-| message                                    | when                                                                                                                |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
-| `{"type":"entry","agent","index","entry"}` | an entry is new or changed (a tool call's status, its diff)                                                         |
-| `{"type":"append","agent","index","text"}` | more text for the entry at `index` (the answer as it is written)                                                    |
-| `{"type":"agent","agent":{...}}`           | the agent changed: `state`, `busy`, `pending`, `title`, `mode`, `options`, `commands`, `subagents`, `plan`, `usage` |
-| `{"type":"removed","agent"}`               | `agent.rm` forgot it                                                                                                |
+| message                                    | when                                                                                                                              |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| `{"type":"entry","agent","index","entry"}` | an entry is new or changed (a tool call's status, its diff)                                                                       |
+| `{"type":"append","agent","index","text"}` | more text for the entry at `index` (the answer as it is written)                                                                  |
+| `{"type":"agent","agent":{...}}`           | the agent changed: `state`, `busy`, `pending`, `title`, `mode`, `options`, `commands`, `subagents`, `background`, `plan`, `usage` |
+| `{"type":"removed","agent"}`               | `agent.rm` forgot it                                                                                                              |
 
 Or read it, from entry `from` on, with `agent.get`:
 
@@ -280,6 +280,15 @@ kind it started (`Explore`, `Plan`, `general-purpose`), and `title`, what it was
 words are entries with `parent`, the id of that call, kept apart from the agent's words (subagents run side by side).
 While a turn is on, the agent's `subagents` lists the ones at work, each `{id, type, title, status}`. Every tool entry
 has `name`, the tool's own name as the adapter gives it (`Bash`, `Edit`, `Agent`); `tool` is the ACP kind.
+
+What an agent left running in the background is its `background` (0.2.28), turn or no turn: a command it started in
+the background, a monitor, a background subagent, each `{id, type, title, call?, since}` (`type` as Claude Code names
+it, `local_bash` for a command; `call` is the id of the tool entry that started it; `since` when it was first seen). An
+agent that is not `busy` and has some is not resting: the work goes on outside its turn, and when a task ends it
+begins a turn by itself. Only what the agent's own program started that way is known: the processes a command starts
+in turn (a script that runs other agents) are no tasks of it, and show only as that one command. Only Claude Code
+says it, through the same request as its state: an agent started before 0.2.28 has none until it is resumed
+(`agent.kill`, `agent.resume`, which ends what it has in the background), and for the other kinds it is empty.
 
 A picture a tool call gives (a screenshot the agent read) is kept out of the call's entry, which goes out with every
 event: the entry's `images` names each one's `mimeType` and `bytes`, its `content` holds the same in place of the
@@ -789,7 +798,13 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
   `cwd` is the folder a client offers for a new agent of it (`agent.start` still takes its own), and a kind's
   `mode` the mode its agents are put in when `agent.start` names none (how much they may do without asking; a start
   whose agent cannot be put in it fails and the agent is ended; an agent resumed later is not put in it again):
-  `agent.list` tells the three as `places`, `{ "claude": { "workspace": "clws-claude", "cwd": "/root/app", "mode": "auto" } }`. Setting `agents` replaces the whole default:
+  `agent.list` tells the three as `places`, `{ "claude": { "workspace": "clws-claude", "cwd": "/root/app", "mode": "auto" } }`. A kind's
+  `models` (0.2.28) are models its agents can be put on that the agent may not list itself, each
+  `{ "value", "name"?, "description"? }`: they are added to the choices of the agent's model setting (`options` of
+  `agent.list`), after the agent's own, and `agent.option` sets one as any other. It is for a model the account has
+  and the agent does not offer: Claude Code logged in with a token of `claude setup-token` cannot read the account's
+  list of models (the token may only send requests) and offers its five short names, yet takes a model id it is
+  given. The agent still decides: a value it refuses is answered 502 `TERMINALS_AGENT_ERROR` with its words. Setting `agents` replaces the whole default:
   list every kind wanted, `claude`, `codex` and `grok` included. The variables `REX_*`, `HERDR_*`,
   `CLAUDECODE` and `CLAUDE_CODE_ENTRYPOINT` are removed before the adapter starts: inherited, they make an agent act
   on the session of whoever started herdr-core.
@@ -797,7 +812,8 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
 ```json
 { "modules": { "terminals": { "settings": { "session": "work", "reconnectMs": 500,
   "agents": {
-    "claude": { "argv": ["claude-agent-acp"], "env": { "CLAUDE_CODE_EXECUTABLE": "/home/me/.local/bin/claude" } },
+    "claude": { "argv": ["claude-agent-acp"], "env": { "CLAUDE_CODE_EXECUTABLE": "/home/me/.local/bin/claude" },
+      "models": [{ "value": "claude-mythos-5-2", "name": "Mythos 5.2" }] },
     "codex": { "argv": ["npx", "-y", "-p", "@openai/codex@0.177.3", "-p", "@agentclientprotocol/codex-acp@2.14.0", "codex-acp"],
       "env": { "CODEX_PATH": "codex" } } } } } } }
 ```

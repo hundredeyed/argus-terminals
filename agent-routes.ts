@@ -243,6 +243,21 @@ const AgentView = Type.Object(
       }),
       { description: 'The subagents at work while a turn is on (Agent calls not done yet); empty between turns.' },
     ),
+    background: Type.Array(
+      Type.Object({
+        id: Type.String({ description: "The task's id, as the agent names it." }),
+        type: Type.String({
+          description: 'local_bash (a command), local_agent (a subagent), ... as Claude Code says it.',
+        }),
+        title: Type.String({ description: 'What it does, in the words the agent gave it.' }),
+        call: Type.Optional(Type.String({ description: 'The tool entry that started it, when the agent said which.' })),
+        since: Type.String({ description: 'When it was first seen running, ISO 8601.' }),
+      }),
+      {
+        description:
+          'What the agent left running in the background, turn or no turn: a command started in the background, a monitor, a background subagent. An agent that is not busy and has some is not resting: it begins a turn by itself when one ends. Only Claude Code says it, for a session opened or resumed by terminals 0.2.28 or later; empty otherwise.',
+      },
+    ),
     plan: Type.Optional(Type.Array(Type.Unknown())),
     usage: Type.Optional(Type.Object({}, { additionalProperties: true })),
     pending: Type.Array(
@@ -342,6 +357,15 @@ const AgentView = Type.Object(
         commands: [{ name: 'review', description: 'Review the current changes', hint: 'what to focus on' }],
         subagents: [
           { id: 'toolu_01', type: 'Explore', title: 'Find where invoices are computed', status: 'in_progress' },
+        ],
+        background: [
+          {
+            id: 'b4gdctk44',
+            type: 'local_bash',
+            title: 'Run the whole test suite',
+            call: 'toolu_03',
+            since: '2026-12-15T22:19:06.000Z',
+          },
         ],
         pending: [],
         entries: 4,
