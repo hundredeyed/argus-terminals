@@ -1229,6 +1229,21 @@ test('a kind with a mode of its own: its agents start in it, a start names anoth
   // Not left running in a mode nobody chose.
   const left = made.list().find((agent) => agent.kind === 'wrong')
   assert.ok(left === undefined || left.state === 'finished' || left.error !== undefined)
+  // A module's own agent that did not start is not left at all: the error is all there is of it.
+  const before = made.list().length
+  const removed: string[] = []
+  made.subscribe((event) => {
+    if (event.type === 'removed') removed.push(event.agent)
+  })
+  await assert.rejects(made.start({ kind: 'wrong', cwd: root, discardFailed: true }), /could not be set/)
+  assert.equal(made.list().length, before)
+  assert.equal(removed.length, 1)
+  // One that starts is kept as any other.
+  const kept = await made.start({ kind: 'free', cwd: root, discardFailed: true })
+  assert.equal(
+    made.list().some((agent) => agent.id === kept.id),
+    true,
+  )
 })
 
 test('waiting: a turn that ended unseen, a permission asked; seeing it ends the wait, a snooze puts it off, a restart keeps both', async () => {

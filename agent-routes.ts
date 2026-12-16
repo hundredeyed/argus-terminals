@@ -474,6 +474,12 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
                   "false: no topic is ever made for this agent's conversation, so nothing of it is sent to the topics' model (an agent a module starts for a task of its own, which nobody reads). Default true.",
               }),
             ),
+            discardFailed: Type.Optional(
+              Type.Boolean({
+                description:
+                  'true: an agent whose start fails is removed with its terminal and files, and only the error is answered (an agent a module starts for a task of its own: nobody would look at what is left of it). Default false: it stays, finished, with its error.',
+              }),
+            ),
           },
           { additionalProperties: false, examples: [{ kind: 'claude', cwd: '/home/me/app', name: 'reviewer' }] },
         ),

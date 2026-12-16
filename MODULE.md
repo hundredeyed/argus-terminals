@@ -320,7 +320,9 @@ the first prompt and the start of the answer, and made again at a turn's end onl
 sent and an hour has passed since, from the last six prompts and the topic there is (the model keeps it or gives
 another). An agent nobody writes to is never asked about again. A model that fails gives no topic, is tried again
 no sooner than five minutes later, and stops nothing. `agent.start` with `"topic": false` starts an agent that
-never gets one, and of whose conversation nothing is sent (a module's own agent, which nobody reads).
+never gets one, and of whose conversation nothing is sent (a module's own agent, which nobody reads). With
+`"discardFailed": true` (0.2.29) an agent whose start fails is removed with its terminal and files, and only the
+error is answered; without it the agent stays, finished, with its `error`, for the operator to look at.
 
 `agent.recap` (0.2.26) answers a recap of an agent's conversation, for the operator who comes back to it and wants
 to remember where it stands:

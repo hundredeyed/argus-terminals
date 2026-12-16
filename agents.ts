@@ -1929,6 +1929,8 @@ export interface StartParams {
   options?: Record<string, string | boolean>
   // false: no topic is made for its conversation (an agent of the server's own, which nobody reads).
   topic?: boolean
+  // true: an agent whose start fails is removed, not left finished with its error (nobody would look at it).
+  discardFailed?: boolean
 }
 
 /** The agents of this server: started here, or found again in herdr-core by their labels. */
@@ -2214,11 +2216,21 @@ export class Agents {
       params.instructions === undefined
         ? undefined
         : { mode: 'append', content: [{ type: 'text', text: params.instructions }] }
-    await this.#begin(agent, undefined, systemPrompt)
-    if (params.mode !== undefined) await agent.setMode(params.mode)
-    else if (adapter.mode !== undefined) await this.#kindMode(agent, params.kind, adapter.mode)
-    for (const [option, value] of Object.entries(params.options ?? {})) await agent.setOption(option, value)
-    if (params.prompt !== undefined) await agent.prompt(params.prompt)
+    try {
+      await this.#begin(agent, undefined, systemPrompt)
+      if (params.mode !== undefined) await agent.setMode(params.mode)
+      else if (adapter.mode !== undefined) await this.#kindMode(agent, params.kind, adapter.mode)
+      for (const [option, value] of Object.entries(params.options ?? {})) await agent.setOption(option, value)
+      if (params.prompt !== undefined) await agent.prompt(params.prompt)
+    } catch (err) {
+      // A module's own agent that did not start (no network, no login) is not left in the list for the operator to
+      // clear away: whoever started it has the error.
+      if (params.discardFailed === true) {
+        await this.#host.kill(agent.terminal).catch(() => undefined)
+        await this.#drop(agent)
+      }
+      throw err
+    }
     return agent.view()
   }
 
@@ -2490,10 +2502,16 @@ export class Agents {
     const agent = this.#find(id)
     if (agent.state !== 'finished')
       throw new AgentError(409, 'TERMINALS_AGENT_RUNNING', `agent "${id}" is running; kill it first`)
+    await this.#drop(agent)
+  }
+
+  // Forgets an agent whose terminal has ended (or was just killed): the terminal, the files, its place in the list.
+  async #drop(agent: Agent): Promise<void> {
+    const id = agent.id
     agent.close()
     await this.#host.remove(agent.terminal).catch(() => undefined)
     // Its files go too: the conversation is the journal's to keep (and the files grow to hundreds of MB).
-    if (AGENT_DIR.test(agent.dir)) await this.#host.forget(agent.dir, agent.on)
+    if (AGENT_DIR.test(agent.dir)) await this.#host.forget(agent.dir, agent.on).catch(() => undefined)
     else this.#log.warn({ agent: id, dir: agent.dir }, 'an agent folder of an unknown shape kept')
     this.#agents.delete(id)
     this.#unnamed.delete(id)
