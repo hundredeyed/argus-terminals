@@ -1216,34 +1216,36 @@ test('a kind with a mode of its own: its agents start in it, a start names anoth
     {
       free: { argv: [process.execPath, FAKE], mode: 'auto' },
       wrong: { argv: [process.execPath, FAKE], mode: 'nothing-asked' },
+      out: { argv: [process.execPath, FAKE], env: { FAKE_ACP_LOGGED_OUT: '1' } },
     },
     quiet,
   )
   managers.add(made)
   assert.equal((await made.start({ kind: 'free', cwd: root })).mode, 'auto')
   assert.equal((await made.start({ kind: 'free', cwd: root, mode: 'default' })).mode, 'default')
-  await assert.rejects(
-    made.start({ kind: 'wrong', cwd: root }),
-    /mode "nothing-asked" of the kind "wrong" could not be set: the agent offers default, auto/,
-  )
-  // Not left running in a mode nobody chose.
-  const left = made.list().find((agent) => agent.kind === 'wrong')
-  assert.ok(left === undefined || left.state === 'finished' || left.error !== undefined)
-  // A module's own agent that did not start is not left at all: the error is all there is of it.
-  const before = made.list().length
   const removed: string[] = []
   made.subscribe((event) => {
     if (event.type === 'removed') removed.push(event.agent)
   })
-  await assert.rejects(made.start({ kind: 'wrong', cwd: root, discardFailed: true }), /could not be set/)
+  const before = made.list().length
+  // Not left running in a mode nobody chose, and not left at all: the error is all there is of it.
+  await assert.rejects(
+    made.start({ kind: 'wrong', cwd: root }),
+    /mode "nothing-asked" of the kind "wrong" could not be set: the agent offers default, auto/,
+  )
   assert.equal(made.list().length, before)
   assert.equal(removed.length, 1)
-  // One that starts is kept as any other.
-  const kept = await made.start({ kind: 'free', cwd: root, discardFailed: true })
-  assert.equal(
-    made.list().some((agent) => agent.id === kept.id),
-    true,
-  )
+  // No login where it runs: said so, and where; not left either.
+  await assert.rejects(made.start({ kind: 'out', cwd: root }), (err: unknown) => {
+    assert.ok(err instanceof Error && 'code' in err && err.code === 'TERMINALS_AGENT_LOGIN')
+    assert.match(err.message, /^Authentication required: the out agent is not logged in on the server's machine\./)
+    return true
+  })
+  assert.equal(made.list().length, before)
+  // Asked to, a failed one stays, finished, with its error.
+  await assert.rejects(made.start({ kind: 'wrong', cwd: root, discardFailed: false }), /could not be set/)
+  const left = made.list().find((agent) => agent.kind === 'wrong')
+  assert.ok(left !== undefined && (left.state === 'finished' || left.error !== undefined))
 })
 
 test('waiting: a turn that ended unseen, a permission asked; seeing it ends the wait, a snooze puts it off, a restart keeps both', async () => {

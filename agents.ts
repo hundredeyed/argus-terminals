@@ -1929,8 +1929,23 @@ export interface StartParams {
   options?: Record<string, string | boolean>
   // false: no topic is made for its conversation (an agent of the server's own, which nobody reads).
   topic?: boolean
-  // true: an agent whose start fails is removed, not left finished with its error (nobody would look at it).
+  // An agent whose start fails is removed, with its terminal and files: the error is answered, and an agent with no
+  // conversation would only stand in the list under its name. false keeps it, finished, with its error.
   discardFailed?: boolean
+}
+
+// The agent's own refusal of session/new when it has no login where it runs (Codex's and Claude's adapters answer
+// "Authentication required", ACP's -32000), said so that the operator knows where to log in. Undefined for any
+// other error.
+function loginError(err: unknown, kind: string, workspace: string | undefined, on: string | undefined) {
+  if (!(err instanceof AgentError) || !/authentication required/i.test(err.message)) return undefined
+  const machine = on === undefined ? "the server's machine" : `machine ${on}`
+  const where = workspace === undefined ? `on ${machine}` : `in the workspace ${workspace} on ${machine}`
+  return new AgentError(
+    502,
+    'TERMINALS_AGENT_LOGIN',
+    `${err.message}: the ${kind} agent is not logged in ${where}. Log in there and start the agent again; a new workspace has no login unless its spec gives one, so start it in a workspace that has.`,
+  )
 }
 
 /** The agents of this server: started here, or found again in herdr-core by their labels. */
@@ -2223,13 +2238,13 @@ export class Agents {
       for (const [option, value] of Object.entries(params.options ?? {})) await agent.setOption(option, value)
       if (params.prompt !== undefined) await agent.prompt(params.prompt)
     } catch (err) {
-      // A module's own agent that did not start (no network, no login) is not left in the list for the operator to
-      // clear away: whoever started it has the error.
-      if (params.discardFailed === true) {
+      // An agent that did not start (no network, no login) is not left in the list for the operator to clear away:
+      // whoever started it has the error. A workspace made for it stays (see #made): it may be where to log in.
+      if (params.discardFailed !== false) {
         await this.#host.kill(agent.terminal).catch(() => undefined)
         await this.#drop(agent)
       }
-      throw err
+      throw loginError(err, params.kind, workspace, params.on) ?? err
     }
     return agent.view()
   }

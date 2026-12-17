@@ -320,9 +320,11 @@ the first prompt and the start of the answer, and made again at a turn's end onl
 sent and an hour has passed since, from the last six prompts and the topic there is (the model keeps it or gives
 another). An agent nobody writes to is never asked about again. A model that fails gives no topic, is tried again
 no sooner than five minutes later, and stops nothing. `agent.start` with `"topic": false` starts an agent that
-never gets one, and of whose conversation nothing is sent (a module's own agent, which nobody reads). With
-`"discardFailed": true` (0.2.29) an agent whose start fails is removed with its terminal and files, and only the
-error is answered; without it the agent stays, finished, with its `error`, for the operator to look at.
+never gets one, and of whose conversation nothing is sent (a module's own agent, which nobody reads). An agent
+whose start fails (no login, no network) is removed with its terminal and files, and only the error is answered
+(0.2.30; in 0.2.29 only with `"discardFailed": true`); `"discardFailed": false` keeps it, finished, with its
+`error`. A workspace made for it with `fresh` stays either way. An agent that refuses `session/new` for want of a
+login is answered 502 `TERMINALS_AGENT_LOGIN`, naming where it is not logged in.
 
 `agent.recap` (0.2.26) answers a recap of an agent's conversation, for the operator who comes back to it and wants
 to remember where it stands:
@@ -877,7 +879,8 @@ server and are gone only when herdr-core ends them.
   `TERMINALS_PERMISSION_OPTION`, `TERMINALS_AGENT_EMPTY` (a prompt with no words, pictures or files),
   `TERMINALS_AGENT_NO_IMAGES`, `TERMINALS_AGENT_NO_FILES` (pictures or files for an agent that takes none); 409 `TERMINALS_AGENT_BUSY` (a turn is on and 20 prompts wait for its end already), `TERMINALS_AGENT_ENDED` (its program
   ended: `agent.resume`), `TERMINALS_AGENT_RUNNING`, `TERMINALS_AGENT_STARTING`, `TERMINALS_AGENT_NO_SESSION`; 502
-  `TERMINALS_AGENT_FAILED` (the adapter did not start: its stderr is in `err.log` beside it) and
+  `TERMINALS_AGENT_FAILED` (the adapter did not start: its stderr is in `err.log` beside it),
+  `TERMINALS_AGENT_LOGIN` (the agent is not logged in where it runs: the message says where) and
   `TERMINALS_AGENT_ERROR` (the agent refused a request); 504 `TERMINALS_AGENT_TIMEOUT` (no answer to `initialize`,
   `session/new` or `session/load` in 120 s, and the terminal is killed; or no answer to `session/set_mode` or
   `session/set_config_option` in 120 s, from `agent.mode`, `agent.option`, or `mode` and `options` of `agent.start`,

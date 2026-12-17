@@ -477,7 +477,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
             discardFailed: Type.Optional(
               Type.Boolean({
                 description:
-                  'true: an agent whose start fails is removed with its terminal and files, and only the error is answered (an agent a module starts for a task of its own: nobody would look at what is left of it). Default false: it stays, finished, with its error.',
+                  'Default true: an agent whose start fails (no login, no network) is removed with its terminal and files, and only the error is answered. false: it stays, finished, with its error. A workspace made for it (fresh) stays either way.',
               }),
             ),
           },

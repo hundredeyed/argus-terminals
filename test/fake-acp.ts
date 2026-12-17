@@ -427,6 +427,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       })
       break
     case 'session/new':
+      // As codex-acp answers without a login.
+      if (process.env.FAKE_ACP_LOGGED_OUT === '1') {
+        send({ id, error: { code: -32000, message: 'Authentication required' } })
+        break
+      }
       states = statesOf(params)
       instructions = instructionsOf(params)
       mcpServers = mcpServersOf(params)
