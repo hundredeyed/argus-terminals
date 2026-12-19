@@ -537,6 +537,9 @@ class Agent {
   updated = Date.now()
   readonly entries: Entry[] = []
   readonly pending = new Map<string, Permission>()
+  // The permissions a module of the server asks on this agent's behalf (ask): shown in `pending` like the agent's
+  // own, answered here and never sent to the agent. By request id.
+  readonly #forServer = new Map<string, (option: string | undefined) => void>()
   readonly questions = new Map<string, Question>()
   // Entries the operator has seen; undefined until that is known (an agent of before 0.2.17, until it is read).
   seen: number | undefined
@@ -1016,6 +1019,7 @@ class Agent {
     this.#taskCalls.clear()
     this.#held = []
     this.pending.clear()
+    this.#settleAsked()
     this.questions.clear()
     for (const [id, waiter] of this.#waiters) {
       this.#waiters.delete(id)
@@ -1236,8 +1240,10 @@ class Agent {
   cancel(): void {
     if (this.sessionId === undefined) return
     for (const permission of this.pending.values())
-      this.answer(permission.request, { outcome: { outcome: 'cancelled' } })
+      if (!this.#forServer.has(permission.request))
+        this.answer(permission.request, { outcome: { outcome: 'cancelled' } })
     this.pending.clear()
+    this.#settleAsked()
     for (const question of this.questions.values()) this.answer(question.request, { action: 'cancel' })
     this.questions.clear()
     this.#held = []
@@ -1253,6 +1259,14 @@ class Agent {
       throw new AgentError(404, 'TERMINALS_PERMISSION_NOT_FOUND', `agent "${this.id}" asks nothing as ${request}`)
     if (option !== undefined && !permission.options.some((o) => o.optionId === option))
       throw new AgentError(400, 'TERMINALS_PERMISSION_OPTION', `no option "${option}" for ${request}`)
+    const asked = this.#forServer.get(request)
+    if (asked !== undefined) {
+      this.#forServer.delete(request)
+      this.pending.delete(request)
+      asked(option)
+      this.#changed()
+      return
+    }
     this.answer(
       request,
       option === undefined
@@ -1261,6 +1275,41 @@ class Agent {
     )
     this.pending.delete(request)
     this.#changed()
+  }
+
+  /**
+   * Asks the operator a permission on this agent's behalf, for something a module of the server would do for it (the
+   * agents module asks before an agent starts another): it is in `pending` like the agent's own, so a client shows
+   * it and answers it with agent.permission. Resolves with the option chosen, or undefined when it is cancelled, the
+   * agent ends, or `signal` aborts. Nothing of it reaches the agent, and a restart of the server forgets it.
+   */
+  ask(title: string, options: Permission['options'], signal?: AbortSignal): Promise<string | undefined> {
+    if (this.state === 'finished') return Promise.resolve(undefined)
+    const request = `argus:${randomBytes(8).toString('hex')}`
+    const { promise, resolve } = Promise.withResolvers<string | undefined>()
+    const done = (option: string | undefined) => {
+      signal?.removeEventListener('abort', aborted)
+      resolve(option)
+    }
+    const aborted = () => {
+      if (!this.#forServer.delete(request)) return
+      this.pending.delete(request)
+      this.#changed()
+      resolve(undefined)
+    }
+    if (signal?.aborted === true) return Promise.resolve(undefined)
+    signal?.addEventListener('abort', aborted, { once: true })
+    this.#forServer.set(request, done)
+    this.pending.set(request, { request, title, options })
+    this.#changed()
+    return promise
+  }
+
+  // The permissions asked on the agent's behalf, answered as cancelled (its turn was cancelled, or it ended).
+  #settleAsked(): void {
+    const waiting = [...this.#forServer.values()]
+    this.#forServer.clear()
+    for (const done of waiting) done(undefined)
   }
 
   /**
@@ -2555,6 +2604,18 @@ export class Agents {
     if (agent.state === 'finished')
       throw new AgentError(409, 'TERMINALS_AGENT_ENDED', `agent "${id}" has ended; agent.resume starts it again`)
     return agent
+  }
+
+  /** Asks the operator a permission on an agent's behalf (Agent.ask); rejects (404) for an agent that is not there. */
+  async ask(
+    id: string,
+    title: string,
+    options: Permission['options'],
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    const agent = this.#find(id)
+    await agent.load()
+    return agent.ask(title, options, signal)
   }
 
   close(): void {

@@ -345,6 +345,40 @@ test('a permission waits for its answer, and a restart of the server keeps it as
   assert.deepEqual(after.at(2), { kind: 'agent', text: 'wrote it' })
 })
 
+test("a permission the server asks on an agent's behalf: pending like its own, answered here, never sent to it", async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'fake', cwd: root })
+  const options = [
+    { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+    { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+  ]
+  const asked = manager.ask(id, 'start an agent "helper"', options)
+  await until(async () => (await manager.get(id)).agent.pending.length === 1, 'it is pending')
+  const [pending] = (await manager.get(id)).agent.pending
+  if (pending === undefined) throw new Error('nothing is pending')
+  assert.ok(pending.request.startsWith('argus:'))
+  assert.equal(pending.title, 'start an agent "helper"')
+  assert.equal((await manager.get(id)).agent.waiting?.reason, 'permission')
+  manager.decide(id, pending.request, 'allow')
+  assert.equal(await asked, 'allow')
+  assert.equal((await manager.get(id)).agent.pending.length, 0)
+  // Nothing of it was sent to the agent.
+  const sent = fs.readFileSync(path.join(root, '.local/state/argus-agents', id, 'in.jsonl'), 'utf8')
+  assert.equal(sent.includes('argus:'), false)
+  // A cancel of the turn answers it as nothing; so does a signal.
+  const second = manager.ask(id, 'again', options)
+  await until(async () => (await manager.get(id)).agent.pending.length === 1, 'it is pending again')
+  manager.cancel(id)
+  assert.equal(await second, undefined)
+  const stop = new AbortController()
+  const third = manager.ask(id, 'once more', options, stop.signal)
+  stop.abort()
+  assert.equal(await third, undefined)
+  assert.equal((await manager.get(id)).agent.pending.length, 0)
+  await assert.rejects(manager.ask('nobody', 'x', options), { code: 'TERMINALS_AGENT_NOT_FOUND' })
+})
+
 test('a request the client does not offer is refused, and the turn goes on', async () => {
   const { root, agents } = setup()
   const manager = agents()

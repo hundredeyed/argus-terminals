@@ -231,6 +231,16 @@ export interface AgentsApi {
   serveMcp(handler: McpHandler): () => void
   // Resolves when the agents herdr-core keeps have been found again (after the last connect): list() is whole then.
   found(): Promise<void>
+  // Asks the operator a permission on an agent's behalf, for something a module would do for it: shown in the
+  // agent's `pending` like its own permissions and answered with agent.permission, never sent to the agent. Resolves
+  // with the chosen option's id, or undefined (cancelled, the agent ended, `signal` aborted); rejects (404) for an
+  // agent that is not there. A restart of the server forgets it.
+  ask(
+    agent: string,
+    title: string,
+    options: { optionId: string; name: string; kind: string }[],
+    signal?: AbortSignal,
+  ): Promise<string | undefined>
 }
 
 /** A call herdr-core answered: the method, the params it was given and its answer. */
@@ -463,6 +473,7 @@ const terminals: ArgusModule<TerminalsApi, TerminalsSettings> = async (app, conf
       image: (id, index, n = 0) => agents.image(id, index, n),
       serveMcp: (handler) => agents.serveMcp(handler),
       found: () => found,
+      ask: (agent, title, options, signal) => agents.ask(agent, title, options, signal),
     },
   }
 }

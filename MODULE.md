@@ -691,6 +691,7 @@ agents: {
   image(id: string, index: number, n?: number): Promise<{ mimeType: string; data: string }>
   found(): Promise<void>
   serveMcp(handler: ((call: { agent: AgentView; message: Record<string, unknown> }) => Promise<Record<string, unknown>>) & { instructions?: (agent: AgentView) => Promise<string | undefined> }): () => void
+  ask(agent: string, title: string, options: { optionId: string; name: string; kind: string }[], signal?: AbortSignal): Promise<string | undefined>
 }
 ```
 
@@ -714,6 +715,13 @@ one to name: the handler's `http(agent)` resolves to `{ url, headers }` (or `und
 `{ "type": "http", "name": "argus", "url": ..., "headers": [{ "name", "value" }] }`; its requests then go to that
 address, not through this module. Such an agent's `mcp` is true only on the server's own machine (no `on`, no
 workspace), from where the address is reached.
+
+`ask()` (0.2.32) asks the operator a permission on an agent's behalf, for something a module would do for it (the
+agents module asks before an agent starts another): it stands in the agent's `pending` like the agent's own
+permissions, with a request id `argus:<hex>`, the given `title` and `options`, so a client shows it and answers it
+with `agent.permission`; nothing of it is sent to the agent. It resolves with the chosen option's id, or `undefined`
+when the agent's turn is cancelled, the agent ends, or `signal` aborts (the permission then leaves `pending`); it
+rejects with `statusCode` 404 for an agent that is not there. A restart of the server forgets it.
 
 ## Events
 
