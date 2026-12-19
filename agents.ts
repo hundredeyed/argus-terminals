@@ -2305,10 +2305,27 @@ export class Agents {
       await agent.connect()
       await agent.open(resume, systemPrompt)
     } catch (err) {
-      agent.error = err instanceof Error ? err.message : String(err)
+      // A program that exited before it answered says why only on its stderr ("codex-acp: not found" when a kind is
+      // started in a workspace whose image does not have it): that is the error then.
+      const said = agent.state === 'finished' ? await this.#stderr(agent) : ''
+      agent.error =
+        said !== ''
+          ? `the agent's program exited before it answered: ${said}`
+          : err instanceof Error
+            ? err.message
+            : String(err)
       await this.#host.kill(agent.terminal).catch(() => undefined)
+      if (said !== '') throw new AgentError(502, 'TERMINALS_AGENT_FAILED', agent.error)
       throw err instanceof AgentError ? err : new AgentError(502, 'TERMINALS_AGENT_FAILED', agent.error)
     }
+  }
+
+  // The last lines the agent's program wrote to its stderr (err.log beside it), at most 600 characters; empty when
+  // there are none or they cannot be read.
+  async #stderr(agent: Agent): Promise<string> {
+    const read = await this.#host.read(`${agent.dir}/err.log`, agent.on, 0).catch(() => undefined)
+    const lines = (read?.lines ?? []).map((line) => line.trim()).filter((line) => line !== '')
+    return lines.slice(-3).join(' / ').slice(-600)
   }
 
   /** Starts a finished agent anew in a new terminal, with the same files, and loads its session. */

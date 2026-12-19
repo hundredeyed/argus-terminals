@@ -1217,6 +1217,7 @@ test('a kind with a mode of its own: its agents start in it, a start names anoth
       free: { argv: [process.execPath, FAKE], mode: 'auto' },
       wrong: { argv: [process.execPath, FAKE], mode: 'nothing-asked' },
       out: { argv: [process.execPath, FAKE], env: { FAKE_ACP_LOGGED_OUT: '1' } },
+      missing: { argv: ['no-such-acp-adapter'] },
     },
     quiet,
   )
@@ -1239,6 +1240,13 @@ test('a kind with a mode of its own: its agents start in it, a start names anoth
   await assert.rejects(made.start({ kind: 'out', cwd: root }), (err: unknown) => {
     assert.ok(err instanceof Error && 'code' in err && err.code === 'TERMINALS_AGENT_LOGIN')
     assert.match(err.message, /^Authentication required: the out agent is not logged in on the server's machine\./)
+    return true
+  })
+  assert.equal(made.list().length, before)
+  // A program that is not there (a kind started in a workspace whose image lacks it): its stderr says so.
+  await assert.rejects(made.start({ kind: 'missing', cwd: root }), (err: unknown) => {
+    assert.ok(err instanceof Error && 'code' in err && err.code === 'TERMINALS_AGENT_FAILED')
+    assert.match(err.message, /^the agent's program exited before it answered: .*no-such-acp-adapter/)
     return true
   })
   assert.equal(made.list().length, before)

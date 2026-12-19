@@ -879,7 +879,8 @@ server and are gone only when herdr-core ends them.
   `TERMINALS_PERMISSION_OPTION`, `TERMINALS_AGENT_EMPTY` (a prompt with no words, pictures or files),
   `TERMINALS_AGENT_NO_IMAGES`, `TERMINALS_AGENT_NO_FILES` (pictures or files for an agent that takes none); 409 `TERMINALS_AGENT_BUSY` (a turn is on and 20 prompts wait for its end already), `TERMINALS_AGENT_ENDED` (its program
   ended: `agent.resume`), `TERMINALS_AGENT_RUNNING`, `TERMINALS_AGENT_STARTING`, `TERMINALS_AGENT_NO_SESSION`; 502
-  `TERMINALS_AGENT_FAILED` (the adapter did not start: its stderr is in `err.log` beside it),
+  `TERMINALS_AGENT_FAILED` (the adapter did not start: its stderr is in `err.log` beside it, and since 0.2.31 its last
+  lines are in the message when the program exited during the start),
   `TERMINALS_AGENT_LOGIN` (the agent is not logged in where it runs: the message says where) and
   `TERMINALS_AGENT_ERROR` (the agent refused a request); 504 `TERMINALS_AGENT_TIMEOUT` (no answer to `initialize`,
   `session/new` or `session/load` in 120 s, and the terminal is killed; or no answer to `session/set_mode` or
