@@ -306,7 +306,34 @@ An agent without steering (pi, Grok) takes nothing into its turn, so the server 
 listed in the agent's `held` (`{ "text", "images", "files", "at" }`, the oldest first) and answered at once, and when
 the turn ends the oldest held prompt starts a turn of its own; its entry comes then. `agent.cancel` drops the held
 prompts with the turn, the agent's end drops them, and so does a restart of the server: they are kept in memory only.
-At most 20 wait; one more is refused with 409 `TERMINALS_AGENT_BUSY`.
+At most 20 wait. One more is refused with 409 `TERMINALS_AGENT_BUSY`.
+
+To interrupt only the current turn, take `advanceToken` from the first item in `held` and send it with the agent ID.
+If the first item has no token, this operation is unavailable. Never substitute `agent.cancel`.
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"agent":"a1b2c3d4","advanceToken":"0123456789abcdef0123456789abcdef"}' \
+  http://127.0.0.1:7700/api/terminals/agent.advance
+```
+
+HTTP 202 acknowledges the interruption request.
+
+```json
+{ "accepted": true }
+```
+
+Pending questions and permissions are cancelled. The first item shows `advancing: true` until the turn ends.
+The server then dispatches one prompt per turn, oldest first, with the original images and files. Observe
+`agent.events` or read `agent.list` again. A repeated request or a different queue head returns 409
+`TERMINALS_QUEUE_CHANGED` without interrupting the next turn. Do not retry with a different token automatically.
+
+Before a new turn on local Pi with an `openai-codex/` model, the server waits up to 90 seconds for the system
+resolver to find `chatgpt.com`. This includes the first prompt and each held prompt when its turn comes. During
+the wait the agent is busy and `doing` says `waiting for DNS`. Only the lookup repeats, every two seconds after a
+failure. On timeout the caller gets 503 `TERMINALS_AGENT_DNS`, or the agent shows the error for a previously held
+prompt. No prompt was sent. Cancelling during the wait stops it (422 `TERMINALS_AGENT_CANCELLED`). There is no
+replay after dispatch. A remote machine or workspace has its own resolver and skips this check.
 
 `doing` of an agent (0.2.24) says what it does while a turn is on: the title of the tool call it began last and has
 not ended (`"Run swift test"`, its first line, at most 120 characters), else `"thinking"` or `"writing"`, as its last
@@ -406,6 +433,114 @@ waits with nothing. Each change is an `agent` event, the end of a snooze's time 
 0.2.17 that was not read since the server started has no `seen` and is never `unread`. `agent.search` (`{"query":"migration"}`) finds the
 entries of every conversation, finished agents included, that hold the words, with the agent, the entry's index and the
 words around them.
+
+### Check and update agent clients
+
+`GET /api/terminals/runtime.updates` lists running Claude Code, Codex and Pi sessions using the standard
+adapters. The Argus server caches the two npm release tags per kind for an hour and unmanaged version
+estimates for five minutes. `?refresh=true` asks again now. Each report checks the active pair once per
+kind and launch environment (this server, `on` host and `workspace` guest). A check never installs anything.
+
+```sh
+curl -s -H "Authorization: Bearer $(argus token)" http://127.0.0.1:7700/api/terminals/runtime.updates
+```
+
+```json
+{
+  "runtimes": [
+    {
+      "agent": "a1b2c3d4",
+      "name": "review",
+      "kind": "claude",
+      "on": "worker",
+      "workspace": "box",
+      "terminal": "worker/t1",
+      "managed": false,
+      "from": { "client": "2.1.331", "acp": "0.112.0" },
+      "to": { "client": "2.1.354", "acp": "0.119.0" },
+      "action": "restart",
+      "available": true,
+      "ready": true
+    },
+    {
+      "agent": "a2b3c4d5",
+      "name": "build",
+      "kind": "claude",
+      "on": "worker",
+      "workspace": "box",
+      "terminal": "worker/t2",
+      "managed": true,
+      "from": { "client": "2.1.354", "acp": "0.119.0" },
+      "to": { "client": "2.1.354", "acp": "0.119.0" },
+      "action": "current",
+      "available": false,
+      "ready": true
+    },
+    {
+      "agent": "a3b4c5d6",
+      "name": "test",
+      "kind": "claude",
+      "on": "worker",
+      "workspace": "other",
+      "terminal": "worker/t3",
+      "managed": false,
+      "from": { "client": "2.1.331", "acp": "0.112.0" },
+      "to": { "client": "2.1.354", "acp": "0.119.0" },
+      "action": "update",
+      "available": true,
+      "ready": false
+    }
+  ]
+}
+```
+
+With `managed: false`, `from` is an estimate from the adapter configuration and the installation on
+the target. An unknown version is omitted. Compare the client and ACP adapter as a pair.
+
+| GET `action`           | `available` | Meaning for the selected session                                                                               |
+| ---------------------- | ----------- | -------------------------------------------------------------------------------------------------------------- |
+| `update`               | true        | The offered pair needs activation here. Argus may install it or reuse staged files.                            |
+| `restart`              | true        | The offered pair is already active here. Resume this session on it without installing or changing the default. |
+| `current`              | false       | Both reported versions match the offer. No action is needed.                                                   |
+| omitted with `problem` | false       | A check failed or a component would be downgraded. Show the problem and refresh.                               |
+
+`ready` is independent of the action. A busy peer can show `restart` with `ready: false`.
+An incomplete `from` never implies `current`. Only enable a command when both `available` and `ready`
+are true and there is no `problem`. On confirmation, echo the selected row's `agent`, `terminal`, `to`
+and `action` to **the same server**. Keep the confirmed values even if a newer report arrives.
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'Content-Type: application/json' \
+  -d '{"agent":"a1b2c3d4","terminal":"worker/t1","action":"restart","to":{"client":"2.1.354","acp":"0.119.0"}}' \
+  http://127.0.0.1:7700/api/terminals/runtime.update
+```
+
+```json
+{ "accepted": true }
+```
+
+POST accepts `update` or `restart`. Sending `current` gives 400. A changed terminal or busy agent gives 409.
+For older clients, omitting `action` still allows installation. Older servers omit `action` on GET.
+Offer only the legacy update flow there. Never retry a restart without its explicit action.
+
+HTTP 202 starts a job. Poll the list for its `phase` and `detail`. The job checks the offer and target
+again in `checking`. A changed action or offer ends in `failed` before the switch. Refresh and ask again.
+Only `update` enters `installing`. A restart verifies the active pair and executable, then goes straight
+to `resuming`. A missing or broken installation fails the restart. Both jobs can enter `recovering`
+and finish with `updated` or `failed`. A busy agent, pending question, permission or background
+task blocks the switch, including one that arrived during staging. Only the selected process is stopped.
+The module calls ACP `session/load` with the same session id and restores mode, model and effort where supported.
+A failed load triggers an attempt to resume the previous version. No prompts are replayed. A job lives in memory.
+After a lost connection, check the session before retrying. Do not restart the server during an update.
+
+The target needs Node and npm, access to the npm registry and space for both versions. Package lifecycle scripts
+are disabled. Each user on each machine or hvm guest has separate releases under
+`~/.local/share/argus/runtimes/<kind>/<client>-<adapter>`. Only after a successful resume does the module
+replace `current` there. Subsequent starts and ordinary resumes in that environment use the selected versions.
+Other running sessions keep their own versions. Old releases are retained. The shell's global installations
+stay unchanged. Managed launches set `CLAUDE_CODE_EXECUTABLE` or `CODEX_PATH`, or put Pi first on `PATH`.
+A custom Pi ACP `piCommand` prevents switching. Custom adapter commands with additional flags are outside
+this flow. A new client does not grant model access. The provider and account still decide.
 
 ### A shell or a program
 
@@ -777,6 +912,13 @@ and the folder exists), else `<XDG_STATE_HOME>/herdr-core/<session>/<session>.so
   (`provider.zdr`, `data_collection: deny`). A model no such provider serves then gives no topic and no recap; the
   log says so (`an agent's topic could not be made`, `an agent's recap could not be made`).
 - `openrouterUrl`: OpenRouter's API, `https://openrouter.ai/api/v1`; another address only for a test.
+- `localCodexFullAccess` (default `false`) applies on macOS to new local `codex` sessions, including starts from
+  Nuit and `peer_start`. It changes the adapter's default `agent` mode to `agent-full-access` before the first
+  prompt. This gives unrestricted file and network access without approval (`danger-full-access`, `never`).
+  An explicit `mode`, `options.mode`, adapter mode, `INITIAL_AGENT_MODE` or named permission profile takes
+  precedence. Remote machines and hvm workspaces are excluded. Reattaching leaves live sessions alone.
+  Resume restores the session's last mode without applying the new default to older sessions. To change
+  an idle session in place, use `agent.mode` with its id and one of its advertised modes.
 - `agents`: the kinds `agent.start` can run, each `{ "argv": [...], "env": {...} }`: an ACP adapter's command line,
   run on the agent's machine through `/bin/sh`, with the extra environment. The default runs the adapters through
   `npx` (Node and npm needed on that machine): `claude` is `@agentclientprotocol/claude-agent-acp@0.112.0` (it uses

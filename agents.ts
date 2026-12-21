@@ -8,8 +8,11 @@
 import { createHash, randomBytes } from 'node:crypto'
 
 import { OUT_FILTER, STAMP } from './out-filter.ts'
+import { piDnsReady } from './pi-dns.ts'
 import { recapAsk, recapLabel, recapOf } from './recaps.ts'
 import type { Exchange, KeptRecap, Recap, RecapMaker } from './recaps.ts'
+import { idle, managed, parseTag, runtimeAction, Runtimes, tag, target } from './runtimes.ts'
+import type { Release, RuntimeAction, Target } from './runtimes.ts'
 import type { Attachment } from './streams.ts'
 import { TOPIC_OFF, topicAsk, topicDue, topicLabel, topicOf } from './topics.ts'
 import type { Topic, TopicMaker } from './topics.ts'
@@ -114,8 +117,10 @@ export class AgentError extends Error {
 const AGENT_DIR = /\/\.local\/state\/argus-agents\/a[0-9a-f]{8}$/
 
 const notFound = (id: string) => new AgentError(404, 'TERMINALS_AGENT_NOT_FOUND', `no agent "${id}"`)
+const DNS_ERROR = 'Could not resolve chatgpt.com within 90 seconds. The prompt was not sent to Pi.'
 
 // Labels on an agent's terminal: what finds it again after a restart.
+const LABEL_RUNTIME = 'argus.runtime'
 const LABEL_ID = 'argus.agent'
 const LABEL_KIND = 'argus.kind'
 const LABEL_DIR = 'argus.dir'
@@ -346,6 +351,8 @@ export type Entry = { at?: string } & (
 
 /** A prompt that waits for the turn that is on to end: its words, and how many pictures and files go with it. */
 export interface HeldPrompt {
+  advanceToken?: string
+  advancing?: boolean
   text: string
   images: number
   files: number
@@ -495,6 +502,56 @@ export interface McpHandler {
 // The MCP server the agents are told of (MCP-over-ACP, `"type": "acp"`); its id is ours, one per connection.
 const MCP_SERVER = { type: 'acp', name: 'argus', serverId: 'argus' }
 
+const FULL_ACCESS = 'agent-full-access'
+
+class CodexModeMismatch extends AgentError {
+  constructor() {
+    super(409, 'TERMINALS_CODEX_MODE', 'Codex could not match the saved permissions to an available mode.')
+  }
+}
+
+// In codex-acp 2.14.0 the built-in agent always sends workspaceWrite, network off,
+// no extra roots, on-request and auto_review. In 2.16.1 both agent and workspace-write
+// inherit sandbox_workspace_write. Only the latter changes its description when this
+// happens. Require the exact built-in pair on these verified versions, failing closed
+// on other adapters, changed descriptions, grouped profiles or missing evidence.
+function plainCodexOptions(options: unknown) {
+  if (!Array.isArray(options)) return false
+  const modes = options.filter((o): o is Json => isJson(o) && (o.id === 'mode' || o.category === 'mode'))
+  const mode = modes[0]
+  return (
+    modes.length === 1 &&
+    mode?.id === 'mode' &&
+    mode.currentValue === 'agent' &&
+    mode.type === 'select' &&
+    plainCodexModes(mode.options, 'value')
+  )
+}
+
+function plainCodexModes(rows: unknown, key: 'id' | 'value') {
+  if (!Array.isArray(rows) || rows.length !== 4) return false
+  const ids = new Set(rows.map((row) => (isJson(row) ? row[key] : undefined)))
+  return (
+    ['read-only', 'workspace-write', 'agent', FULL_ACCESS].every((id) => ids.has(id)) &&
+    rows.some(
+      (row) =>
+        isJson(row) &&
+        row[key] === 'workspace-write' &&
+        row.description === 'Edit workspace files; ask before writing outside the workspace or accessing the network.',
+    )
+  )
+}
+
+function plainCodexSession(result: unknown) {
+  return (
+    isJson(result) &&
+    isJson(result.modes) &&
+    result.modes.currentModeId === 'agent' &&
+    plainCodexModes(result.modes.availableModes, 'id') &&
+    plainCodexOptions(result.configOptions)
+  )
+}
+
 class Agent {
   readonly id: string
   readonly kind: string
@@ -523,6 +580,15 @@ class Agent {
   // What `doing` was when the listeners were last told of the agent.
   #doingSaid: string | null = null
   mode: string | undefined
+  // Only for the local Codex opt-in. A session must not take prompts before its mode is in place.
+  runtime: Release | undefined
+  #canLoad = false
+  #codexVersion: string | undefined
+  #plainCodex = false
+  #canReopen = false
+  #loadedWith: Json | undefined
+  localCodex = false
+  selectingMode = false
   modes: AgentView['modes'] = []
   options: unknown[] = []
   // The models the operator named for the agent's kind (Adapter.models).
@@ -599,6 +665,7 @@ class Agent {
   // The prompts that wait for the turn to end (see AgentView.held), with what is sent for each. Only in memory: a
   // restart of the server forgets them.
   #held: { blocks: Json[]; view: HeldPrompt }[] = []
+  #dns: AbortController | undefined
   #placed = 0
   #turns = 0
   // A turn the agent began by itself is on (see #stateChanged).
@@ -730,6 +797,54 @@ class Agent {
     return true
   }
 
+  canSwitch() {
+    return !this.#closed && !!this.#attachment && this.#canLoad && this.#waiters.size === 0 && idle(this.view())
+  }
+
+  plainCodex(version: string) {
+    return (
+      this.#codexVersion === version &&
+      this.#plainCodex &&
+      !this.#readFailed &&
+      this.mode === 'agent' &&
+      plainCodexOptions(this.options)
+    )
+  }
+
+  canRetryCodex(adapter: Adapter, next: Release) {
+    if (
+      this.kind !== 'codex' ||
+      this.on !== undefined ||
+      this.workspace !== undefined ||
+      next.acp !== '2.16.1' ||
+      !this.plainCodex('2.14.0') ||
+      adapter.mode !== undefined
+    )
+      return false
+    for (const key of ['INITIAL_AGENT_MODE', 'CODEX_CONFIG']) {
+      if (adapter.env?.[key] !== undefined || process.env[key] !== undefined) return false
+    }
+    // A previous explicit choice takes precedence even if a later load defaulted to agent.
+    for (const { method, params } of this.#requests.values()) {
+      if (method === 'session/set_mode' || (method === 'session/set_config_option' && params.configId === 'mode'))
+        return false
+    }
+    return true
+  }
+
+  async confirmsCodexDefaults() {
+    if (this.#codexVersion !== '2.16.1') return false
+    const result = await this.request('session/options', { cwd: this.cwd }, 15000).catch(() => undefined)
+    await this.readMore()
+    return (
+      plainCodexSession(result) &&
+      !this.#readFailed &&
+      this.#waiters.size === 0 &&
+      this.state === 'starting' &&
+      idle({ ...this.view(), state: 'live' })
+    )
+  }
+
   view(): AgentView {
     return {
       id: this.id,
@@ -739,7 +854,7 @@ class Agent {
       ...(this.on !== undefined && { on: this.on }),
       ...(this.workspace !== undefined && { workspace: this.workspace }),
       terminal: this.terminal,
-      state: this.state,
+      state: this.selectingMode && this.state !== 'finished' ? 'starting' : this.state,
       busy: this.busy,
       images: this.images,
       files: this.files,
@@ -819,6 +934,7 @@ class Agent {
   // start.
   #doing(): string | null {
     if (!this.busy) return null
+    if (this.#dns) return 'waiting for DNS'
     let last: Entry | undefined
     for (let at = this.entries.length - 1, seen = 0; at >= 0 && seen < DOING_ENTRIES; at--, seen++) {
       const entry = this.entries[at]
@@ -1013,6 +1129,7 @@ class Agent {
   }
 
   #finished(reason: string): void {
+    this.#dns?.abort()
     this.state = 'finished'
     this.busy = false
     this.#background = []
@@ -1140,6 +1257,37 @@ class Agent {
     this.#changed()
   }
 
+  // Claude ACP keeps the CLI's initialization snapshot. With a held sessionId, session/options
+  // returns that same snapshot. Without one it starts a non-persistent query in this environment.
+  async checkClaudeCatalog(previous: unknown[]): Promise<string | undefined> {
+    const params = this.#loadedWith
+    const sessionId = this.sessionId
+    if (!this.#canReopen || !params || !sessionId || params.sessionId !== sessionId || !this.canSwitch()) return
+    const prior = modelCatalog(previous)
+    if (!prior || !sameCatalog(prior, modelCatalog(this.options))) return
+
+    const probe = await this.request('session/options', { cwd: this.cwd }, 15000).catch(() => undefined)
+    const offered = isJson(probe) && Array.isArray(probe.configOptions) && modelCatalog(probe.configOptions)
+    if (!offered) return 'Session resumed. Could not check the model catalog.'
+    // A resumed session can legitimately have different choices (including its saved model).
+    // Require a strict expansion of selectable ids. Never publish the probe as session state.
+    if (offered.size <= prior.size || ![...prior.keys()].every((id) => offered.has(id))) return
+
+    // A late config_option_update or a new turn can arrive while the probe is running.
+    await this.readMore()
+    if (!sameCatalog(prior, modelCatalog(this.options))) return
+    if (this.#readFailed || !this.canSwitch() || this.sessionId !== sessionId)
+      return 'Session resumed. Model catalog refresh skipped while unavailable or busy.'
+
+    // Keep the terminal and adapter. Resume opens a fresh query without replaying the transcript.
+    await this.request('session/close', { sessionId })
+    const result = await this.request('session/resume', params)
+    if (!isJson(result) || result.sessionId !== sessionId) throw new Error('Could not confirm the resumed session')
+    const actual = modelCatalog(this.options)
+    if (!actual || ![...offered.keys()].every((id) => actual.has(id)))
+      return 'Session resumed. The session still offers a different model catalog.'
+  }
+
   // Argus's MCP server, when a module serves agents' tools: over ACP for an adapter that takes servers so, else
   // over HTTP for one that takes those and that the module can serve there; else none.
   async #mcpServers(): Promise<Json[]> {
@@ -1153,7 +1301,12 @@ class Agent {
     return [{ type: 'http', name: 'argus', url: at.url, headers }]
   }
 
-  async prompt(words: string, images: PromptImage[] = [], files: PromptFile[] = []): Promise<void> {
+  async prompt(
+    words: string,
+    images: PromptImage[] = [],
+    files: PromptFile[] = [],
+    signal?: AbortSignal,
+  ): Promise<void> {
     if (this.sessionId === undefined)
       throw new AgentError(409, 'TERMINALS_AGENT_STARTING', 'the agent has no session yet')
     if (images.length > 0 && !this.images)
@@ -1175,27 +1328,79 @@ class Agent {
     if (words !== '') blocks.push({ type: 'text', text: words })
     // During a turn the agent began by itself a prompt is sent as at rest: the agent takes it into that turn, which
     // is the prompt's from then on and ends with its answer (tried on claude-agent-acp 0.112.0).
-    if (!this.busy || this.#own) this.#send(this.sessionId, blocks)
+    if (!this.busy || this.#own) await this.#send(this.sessionId, blocks, signal)
     else if (this.steering) await this.#steer(this.sessionId, blocks)
     else this.#hold(blocks, words, images.length, files.length)
   }
 
   // A prompt for an agent that takes none into its turn: kept till the turn ends (see #next).
   #hold(blocks: Json[], words: string, images: number, files: number): void {
-    this.#held.push({ blocks, view: { text: words, images, files, at: new Date().toISOString() } })
+    const advanceToken = randomBytes(16).toString('hex')
+    this.#held.push({ blocks, view: { text: words, images, files, at: new Date().toISOString(), advanceToken } })
     this.#changed()
   }
 
-  // The turn ended: the oldest prompt that waited for it starts the next one. A cancelled turn starts none (cancel
-  // dropped them: the operator stopped the agent, not one turn of several).
+  // Both natural completion and advancing the queue come through here. A full stop clears the queue first.
   #next(): void {
     if (this.busy || this.#replaying || this.sessionId === undefined) return
     const held = this.#held.shift()
-    if (held !== undefined) this.#send(this.sessionId, held.blocks)
+    if (held !== undefined) {
+      // The caller already got its answer when the prompt was queued. Report a refusal on the agent.
+      void this.#send(this.sessionId, held.blocks).catch((err: unknown) => {
+        if (
+          this.#closed ||
+          this.state === 'finished' ||
+          (err instanceof AgentError && err.code === 'TERMINALS_AGENT_CANCELLED')
+        )
+          return
+        this.error = err instanceof AgentError ? err.message : 'A queued prompt could not be sent.'
+        this.#changed()
+      })
+    }
+  }
+
+  // Only a local Pi using the Codex subscription shares this resolver and destination. Reserve the
+  // turn while waiting so another prompt cannot pass it. Never retry a session/prompt write.
+  #needsDns(): boolean {
+    return (
+      this.kind === 'pi' &&
+      this.on === undefined &&
+      this.workspace === undefined &&
+      this.options.some(
+        (option) =>
+          isJson(option) &&
+          (option.id === 'model' || option.category === 'model') &&
+          text(option.currentValue)?.startsWith('openai-codex/'),
+      )
+    )
   }
 
   // A prompt of its own turn.
-  #send(sessionId: string, blocks: Json[]): void {
+  async #send(sessionId: string, blocks: Json[], signal?: AbortSignal): Promise<void> {
+    if (this.error === DNS_ERROR) this.error = undefined
+    if (this.#needsDns()) {
+      this.#dns = new AbortController()
+      const cancelled = signal ? AbortSignal.any([this.#dns.signal, signal]) : this.#dns.signal
+      this.busy = true
+      this.#changed()
+      try {
+        const ready = await piDnsReady(cancelled)
+        if (cancelled.aborted)
+          throw new AgentError(422, 'TERMINALS_AGENT_CANCELLED', 'Cancelled before sending the prompt to Pi.')
+        if (!ready) throw new AgentError(503, 'TERMINALS_AGENT_DNS', DNS_ERROR)
+        if (!this.#attachment || this.sessionId !== sessionId)
+          throw new AgentError(409, 'TERMINALS_AGENT_ENDED', 'Pi disconnected before the prompt was sent.')
+      } catch (err) {
+        this.#dns = undefined
+        this.busy = false
+        if (!this.#closed && this.state !== 'finished') {
+          this.#changed()
+          this.#next()
+        }
+        throw err
+      }
+      this.#dns = undefined
+    }
     this.busy = true
     // When it was sent goes with it (ACP's _meta), so in.jsonl says it after a restart.
     const params = {
@@ -1234,10 +1439,29 @@ class Agent {
         `agent "${this.id}" did not take the prompt into its turn: ${err instanceof Error ? err.message : String(err)}`,
       )
     }
-    if (isJson(result) && result.outcome === 'promptRequired') this.#send(sessionId, blocks)
+    if (isJson(result) && result.outcome === 'promptRequired') await this.#send(sessionId, blocks)
+  }
+
+  // Compare and claim the exact head synchronously. A late click cannot cancel its successor.
+  advance(token: string): void {
+    const head = this.#held[0]
+    if (!this.busy || !this.sessionId || !head || head.view.advanceToken !== token || head.view.advancing)
+      throw new AgentError(409, 'TERMINALS_QUEUE_CHANGED', 'Queue changed or already advancing. Refresh the agent.')
+    head.view = { ...head.view, advancing: true }
+    try {
+      this.#cancelTurn()
+    } catch (error) {
+      delete head.view.advancing
+      throw error
+    }
   }
 
   cancel(): void {
+    this.#held = []
+    this.#cancelTurn()
+  }
+
+  #cancelTurn(): void {
     if (this.sessionId === undefined) return
     for (const permission of this.pending.values())
       if (!this.#forServer.has(permission.request))
@@ -1246,8 +1470,8 @@ class Agent {
     this.#settleAsked()
     for (const question of this.questions.values()) this.answer(question.request, { action: 'cancel' })
     this.questions.clear()
-    this.#held = []
-    this.notify('session/cancel', { sessionId: this.sessionId })
+    if (this.#dns) this.#dns.abort()
+    else this.notify('session/cancel', { sessionId: this.sessionId })
     this.#changed()
     // The turn's end comes from out.jsonl like everything else: read it now, should a signal have been missed.
     void this.readMore()
@@ -1321,6 +1545,21 @@ class Agent {
       throw new AgentError(404, 'TERMINALS_QUESTION_NOT_FOUND', `agent "${this.id}" asks nothing as ${request}`)
     this.answer(request, action === 'accept' ? { action, content: content ?? {} } : { action })
     this.questions.delete(request)
+    this.#changed()
+  }
+
+  // codex-acp reports mode changes as config_option_update, including when Nuit uses agent.option.
+  // Read them during replay too, so resume can restore the last selection.
+  #configOptions(options: unknown[]): void {
+    this.options = options
+    if (this.localCodex) {
+      const mode = options.find((option) => isJson(option) && option.id === 'mode')
+      if (isJson(mode)) this.mode = text(mode.currentValue) ?? this.mode
+    }
+  }
+
+  modeReady(): void {
+    this.selectingMode = false
     this.#changed()
   }
 
@@ -1478,7 +1717,15 @@ class Agent {
     const waiter = this.#waiters.get(id)
     this.#waiters.delete(id)
     const result = message.result
-    if (isJson(message.error)) {
+    if (
+      this.kind === 'codex' &&
+      sent?.method === 'session/load' &&
+      isJson(message.error) &&
+      message.error.code === -32600 &&
+      message.error.message === 'Invalid request: The session permissions do not match an available mode.'
+    ) {
+      waiter?.reject(new CodexModeMismatch())
+    } else if (isJson(message.error)) {
       waiter?.reject(new AgentError(502, 'TERMINALS_AGENT_ERROR', text(message.error.message) ?? 'the agent refused'))
     } else {
       waiter?.resolve(result)
@@ -1495,6 +1742,14 @@ class Agent {
         this.#background = []
         this.#taskCalls.clear()
         const capabilities = isJson(result) && isJson(result.agentCapabilities) ? result.agentCapabilities : {}
+        this.#canLoad = capabilities.loadSession === true
+        const info = isJson(result) && isJson(result.agentInfo) ? result.agentInfo : undefined
+        this.#codexVersion = info?.name === '@agentclientprotocol/codex-acp' ? text(info.version) : undefined
+        this.#plainCodex = false
+        const sessions = capabilities.sessionCapabilities
+        this.#canReopen =
+          isJson(sessions) && isJson(sessions.options) && isJson(sessions.close) && isJson(sessions.resume)
+        this.#loadedWith = undefined
         const prompts = isJson(capabilities.promptCapabilities) ? capabilities.promptCapabilities : {}
         this.images = prompts.image === true
         this.files = prompts.embeddedContext === true
@@ -1528,24 +1783,38 @@ class Agent {
         break
       }
       case 'session/new':
+      case 'session/resume':
       case 'session/load': {
         if (sent.method === 'session/new' && isJson(result)) this.sessionId = text(result.sessionId)
         if (sent.method === 'session/load') this.sessionId = text(sent.params.sessionId)
+        if (this.kind === 'codex')
+          this.#plainCodex =
+            plainCodexSession(result) &&
+            isJson(result) &&
+            (result.sessionId === undefined || result.sessionId === this.sessionId)
+        if (sent.method === 'session/load' && isJson(result) && Array.isArray(result.configOptions))
+          this.#loadedWith = sent.params
         if (this.#skipUntil === id) this.#skipUntil = undefined
-        if (isJson(result) && Array.isArray(result.configOptions)) this.options = result.configOptions as unknown[]
+        if (isJson(result) && Array.isArray(result.configOptions)) this.#configOptions(result.configOptions)
         if (isJson(result) && isJson(result.modes)) {
           const { availableModes, currentModeId } = result.modes
           if (Array.isArray(availableModes))
             this.modes = availableModes.filter(isJson).map((m) => ({ id: text(m.id) ?? '', name: text(m.name) ?? '' }))
           this.mode = text(currentModeId) ?? this.mode
         }
-        if (!isJson(message.error) && this.state === 'starting') this.state = 'live'
+        // A success from an earlier process cannot complete this process's pending load.
+        if (!this.#replaying && !isJson(message.error) && this.state === 'starting') this.state = 'live'
         this.#changed()
+        break
+      }
+      case 'session/set_mode': {
+        // A successful set_mode can have an empty result and no notification.
+        if (this.localCodex && !isJson(message.error)) this.mode = text(sent.params.modeId) ?? this.mode
         break
       }
       case 'session/set_config_option': {
         if (isJson(result) && Array.isArray(result.configOptions)) {
-          this.options = result.configOptions as unknown[]
+          this.#configOptions(result.configOptions)
           this.#changed()
         }
         break
@@ -1773,7 +2042,7 @@ class Agent {
         this.#changed()
         break
       case 'config_option_update':
-        if (Array.isArray(update.configOptions)) this.options = update.configOptions as unknown[]
+        if (Array.isArray(update.configOptions)) this.#configOptions(update.configOptions)
         this.#changed()
         break
       case 'current_mode_update':
@@ -1792,6 +2061,7 @@ class Agent {
 
   close(): void {
     this.#closed = true
+    this.#dns?.abort()
     for (const timer of this.#timers) clearTimeout(timer)
     this.#timers.clear()
     this.#attachment?.close()
@@ -1831,6 +2101,24 @@ function claudeMeta(update: Json): Json {
 }
 const parentOf = (update: Json): string | undefined => text(claudeMeta(update).parentToolUseId)
 const toolNameOf = (update: Json): string | undefined => text(claudeMeta(update).toolName)
+
+// Compare native choices by id and label, ignoring order, selection, descriptions and Argus additions.
+function modelCatalog(options: unknown[]) {
+  const model = options.find((o) => isJson(o) && (o.id === 'model' || o.category === 'model'))
+  if (!isJson(model) || model.type !== 'select' || !Array.isArray(model.options)) return
+  const rows = new Map<string, string>()
+  for (const choice of model.options) {
+    for (const row of isJson(choice) && Array.isArray(choice.options) ? choice.options : [choice]) {
+      if (!isJson(row) || typeof row.value !== 'string' || typeof row.name !== 'string' || rows.has(row.value)) return
+      rows.set(row.value, row.name)
+    }
+  }
+  return rows.size ? rows : undefined
+}
+
+function sameCatalog(a: Map<string, string>, b: Map<string, string> | undefined) {
+  return a.size === b?.size && [...a].every(([id, name]) => b.get(id) === name)
+}
 
 // The agent's settings with the kind's own models added to the choices of its model setting (the one of category or id
 // `model`): the ones the agent does not list itself, after its own. A grouped list gets them as a group of their own.
@@ -2001,6 +2289,11 @@ function loginError(err: unknown, kind: string, workspace: string | undefined, o
 export class Agents {
   readonly #host: AgentHost
   readonly #adapters: Record<string, Adapter>
+  readonly #runtimes: Runtimes
+  readonly #locked = new Set<string>()
+  readonly #switching = new Set<string>()
+  readonly #jobs = new Map<string, { phase: string; detail: string }>()
+  readonly #localCodexFullAccess: boolean
   readonly #log: Logger
   readonly #agents = new Map<string, Agent>()
   readonly #listeners = new Set<(event: AgentEvent) => void>()
@@ -2023,7 +2316,11 @@ export class Agents {
     topics?: TopicMaker,
     recaps?: RecapMaker,
     recapEvery = 10,
+    localCodexFullAccess = false,
+    runtimes = new Runtimes(host),
   ) {
+    this.#runtimes = runtimes
+    this.#localCodexFullAccess = localCodexFullAccess
     this.#host = host
     this.#adapters = adapters
     this.#log = log
@@ -2113,9 +2410,16 @@ export class Agents {
     }
   }
 
-  #make(init: ConstructorParameters<typeof Agent>[3]): Agent {
+  #make(init: ConstructorParameters<typeof Agent>[3], on?: string): Agent {
     const agent = new Agent(this.#host, this.#emit, this.#log, init, () => this.#mcp)
     agent.models = this.#adapters[agent.kind]?.models ?? []
+    agent.localCodex =
+      this.#localCodexFullAccess &&
+      agent.kind === 'codex' &&
+      on === undefined &&
+      agent.on === undefined &&
+      agent.workspace === undefined
+    agent.selectingMode = agent.localCodex && init.state === 'starting'
     this.#agents.set(agent.id, agent)
     return agent
   }
@@ -2151,6 +2455,7 @@ export class Agents {
         topics: labels[LABEL_TOPIC] !== TOPIC_OFF,
         recap: recapOf(labels[LABEL_RECAP]),
       })
+      agent.runtime = parseTag(labels[LABEL_RUNTIME])
       if (agent.state === 'live') live.push(agent)
     }
     for (const agent of live) {
@@ -2234,7 +2539,7 @@ export class Agents {
     return { mimeType: image.mimeType, data: bytes.toString('base64') }
   }
 
-  async start(params: StartParams): Promise<AgentView> {
+  async start(params: StartParams, signal?: AbortSignal): Promise<AgentView> {
     const adapter = this.#adapters[params.kind]
     if (adapter === undefined)
       throw new AgentError(
@@ -2248,34 +2553,43 @@ export class Agents {
     const name = params.name ?? `${params.kind}-${id.slice(1, 5)}`
     const workspace =
       params.fresh === true ? await this.#made(params, adapter.spec, id) : (params.workspace ?? adapter.workspace)
-    const run = launch(adapter, workspace, params.cwd, home)
+    const place = target(params.kind, adapter, params.on, workspace)
+    const release = place && (await this.#runtimes.active(place))
+    const run = launch(place && release ? managed(adapter, place.kind, release) : adapter, workspace, params.cwd, home)
     const terminal = await this.#host.run({
       argv: ['/bin/sh', '-c', SCRIPT, 'argus-agent', dir, ...run.argv],
       cwd: run.cwd,
       env: run.env,
       ...(params.on !== undefined && { on: params.on }),
       name: terminalName(name, id),
-      labels: labelsOf({
+      labels: {
+        ...(release && { [LABEL_RUNTIME]: tag(release) }),
+        ...labelsOf({
+          id,
+          kind: params.kind,
+          dir,
+          name,
+          cwd: params.cwd,
+          workspace,
+          topics: params.topic !== false,
+        }),
+      },
+    })
+    const agent = this.#make(
+      {
         id,
         kind: params.kind,
-        dir,
         name,
         cwd: params.cwd,
+        dir,
+        terminal,
+        state: 'starting',
         workspace,
         topics: params.topic !== false,
-      }),
-    })
-    const agent = this.#make({
-      id,
-      kind: params.kind,
-      name,
-      cwd: params.cwd,
-      dir,
-      terminal,
-      state: 'starting',
-      workspace,
-      topics: params.topic !== false,
-    }).fresh()
+      },
+      params.on,
+    ).fresh()
+    agent.runtime = release
     const systemPrompt =
       params.instructions === undefined
         ? undefined
@@ -2283,15 +2597,32 @@ export class Agents {
     try {
       await this.#begin(agent, undefined, systemPrompt)
       if (params.mode !== undefined) await agent.setMode(params.mode)
-      else if (adapter.mode !== undefined) await this.#kindMode(agent, params.kind, adapter.mode)
+      else if (adapter.mode !== undefined && !(agent.localCodex && params.options?.mode !== undefined))
+        await this.#kindMode(agent, params.kind, adapter.mode)
+      else if (
+        agent.localCodex &&
+        params.options?.mode === undefined &&
+        !adapter.env?.INITIAL_AGENT_MODE &&
+        !process.env.INITIAL_AGENT_MODE &&
+        agent.mode === 'agent'
+      ) {
+        // Only replace the adapter's ordinary Auto review default. A named profile or
+        // restricted mode selected by the adapter is already a choice.
+        await this.#kindMode(agent, params.kind, FULL_ACCESS)
+      }
       for (const [option, value] of Object.entries(params.options ?? {})) await agent.setOption(option, value)
-      if (params.prompt !== undefined) await agent.prompt(params.prompt)
+      if (agent.selectingMode) agent.modeReady()
+      if (params.prompt !== undefined) await agent.prompt(params.prompt, [], [], signal)
     } catch (err) {
       // An agent that did not start (no network, no login) is not left in the list for the operator to clear away:
       // whoever started it has the error. A workspace made for it stays (see #made): it may be where to log in.
       if (params.discardFailed !== false) {
         await this.#host.kill(agent.terminal).catch(() => undefined)
         await this.#drop(agent)
+      } else if (agent.selectingMode && agent.error === undefined) {
+        // A rejected explicit mode or option must not leave a usable session in a different mode.
+        agent.error = err instanceof Error ? err.message : String(err)
+        await this.#host.kill(agent.terminal).catch(() => undefined)
       }
       throw loginError(err, params.kind, workspace, params.on) ?? err
     }
@@ -2349,11 +2680,13 @@ export class Agents {
   }
 
   // Attach, then open the session; an agent that never answers is ended rather than left half started.
-  async #begin(agent: Agent, resume: string | undefined, systemPrompt?: Json): Promise<void> {
+  async #begin(agent: Agent, resume: string | undefined, systemPrompt?: Json, probeCodex = false): Promise<void> {
     try {
       await agent.connect()
       await agent.open(resume, systemPrompt)
     } catch (err) {
+      // The switch owns this failed process until it checks its options and stops it.
+      if (probeCodex && err instanceof CodexModeMismatch) throw err
       // A program that exited before it answered says why only on its stderr ("codex-acp: not found" when a kind is
       // started in a workspace whose image does not have it): that is the error then.
       const said = agent.state === 'finished' ? await this.#stderr(agent) : ''
@@ -2377,8 +2710,208 @@ export class Agents {
     return lines.slice(-3).join(' / ').slice(-600)
   }
 
+  #runtimeTarget(agent: Agent) {
+    return target(agent.kind, this.#adapters[agent.kind], agent.on, agent.workspace)
+  }
+
+  #assertFree(id: string) {
+    if (this.#switching.has(id)) throw new AgentError(409, 'TERMINALS_RUNTIME_BUSY', 'The agent is switching versions')
+  }
+
+  async runtimeUpdates(refresh = false) {
+    const seen = new Set<string>()
+    const looked = new Set<string>()
+    // Share one fresh check within this report only. Another agent may activate a release between polls.
+    const active = new Map<string, Promise<Release | undefined>>()
+    return Promise.all(
+      [...this.#agents.values()].flatMap((agent) => {
+        const place = this.#runtimeTarget(agent)
+        const adapter = this.#adapters[agent.kind]
+        if (!adapter || !place || (agent.state === 'finished' && !this.#jobs.has(agent.id))) return []
+        const key = JSON.stringify(place)
+        const release = this.#runtimes.latest(place.kind, refresh && !seen.has(place.kind))
+        seen.add(place.kind)
+        const installed = active.get(key) ?? release.then((to) => this.#runtimes.active(place, to))
+        active.set(key, installed)
+        const current = agent.runtime ?? this.#runtimes.baseline(place, adapter, refresh && !looked.has(key))
+        if (!agent.runtime) looked.add(key)
+        const row = {
+          agent: agent.id,
+          name: agent.name,
+          terminal: agent.terminal,
+          ...place,
+          managed: !!agent.runtime,
+          ...this.#jobs.get(agent.id),
+        }
+        return [
+          Promise.all([current, release, installed])
+            .then(([from, to, selected]) => {
+              const action = runtimeAction(from, to, selected)
+              return {
+                ...row,
+                from,
+                to,
+                action,
+                problem: action ? undefined : 'Offered release would downgrade a component',
+                available: action === 'update' || action === 'restart',
+                ready: agent.canSwitch() && !this.#locked.has(key),
+              }
+            })
+            .catch(() => ({
+              ...row,
+              action: undefined,
+              ready: false,
+              available: false,
+              problem: 'Unable to check target or registry',
+            })),
+        ]
+      }),
+    )
+  }
+
+  updateRuntime(id: string, terminal: string, next: Release, action?: Exclude<RuntimeAction, 'current'>) {
+    const old = this.#find(id)
+    const place = this.#runtimeTarget(old)
+    if (!place) throw new AgentError(400, 'TERMINALS_RUNTIME_UNSUPPORTED', 'This adapter is not managed')
+    const key = JSON.stringify(place)
+    if (old.terminal !== terminal || !old.canSwitch() || this.#locked.has(key))
+      throw new AgentError(
+        409,
+        'TERMINALS_RUNTIME_BUSY',
+        'Agent changed, busy, waiting, or cannot load its session. Refresh and retry when idle.',
+      )
+    const job = { phase: 'checking', detail: '' }
+    this.#locked.add(key)
+    this.#jobs.set(id, job)
+    void this.#upgrade(old, place, next, job, action)
+      .then((detail) => {
+        job.phase = 'updated'
+        job.detail = detail ?? 'Session resumed'
+      })
+      .catch((error: unknown) => {
+        job.phase = 'failed'
+        job.detail = error instanceof Error ? error.message : 'Update failed'
+      })
+      .finally(() => {
+        this.#switching.delete(id)
+        this.#locked.delete(key)
+      })
+    return { accepted: true }
+  }
+
+  async #upgrade(
+    old: Agent,
+    place: Target,
+    next: Release,
+    job: { phase: string },
+    requested?: Exclude<RuntimeAction, 'current'>,
+  ) {
+    const adapter = this.#adapters[place.kind]
+    if (!adapter) throw new Error('Adapter unavailable')
+    const versions = old.runtime ?? (await this.#runtimes.baseline(place, adapter, true))
+    const offered = await this.#runtimes.latest(place.kind, true)
+    const previous = await this.#runtimes.active(place)
+    const action = runtimeAction(versions, offered, previous)
+    if (tag(next) !== tag(offered) || !action || action === 'current' || (requested && requested !== action))
+      throw new Error('Release or action changed. Refresh before continuing.')
+    // A restart never calls stage, even when the installation has disappeared since the check.
+    if (action === 'restart') await this.#runtimes.verifyActive(place, next)
+    else {
+      job.phase = 'installing'
+      await this.#runtimes.stage(place, next)
+    }
+    // Let the agent keep working throughout the download. Never interrupt a turn that began meanwhile.
+    await old.readMore()
+    if (this.#agents.get(old.id) !== old || !old.canSwitch()) throw new Error('Agent no longer idle. Nothing switched.')
+    const before = old.view()
+    const probeCodex = old.canRetryCodex(adapter, next)
+    this.#switching.add(old.id)
+    job.phase = 'resuming'
+    await this.#stopRuntime(old)
+    try {
+      const check = place.kind === 'claude' && action === 'update'
+      const detail = await this.#restoreRuntime(before, next, check ? old.options : undefined, probeCodex)
+      if (!previous || tag(previous) !== tag(next)) await this.#runtimes.activate(place, next, previous)
+      return detail
+    } catch (error) {
+      job.phase = 'recovering'
+      const reason = error instanceof CodexModeMismatch ? error.message + ' ' : 'Update failed. '
+      try {
+        const failed = this.#find(old.id)
+        if (failed.state !== 'finished') {
+          const view = failed.view()
+          if (
+            view.busy ||
+            view.pending.length ||
+            view.questions.length ||
+            view.background.length ||
+            view.held.length ||
+            view.subagents.length
+          )
+            throw new Error('Agent busy', { cause: error })
+          await this.#stopRuntime(failed)
+        }
+        await this.#restoreRuntime(before, old.runtime ?? null)
+      } catch {
+        throw new Error(
+          reason + 'Could not confirm recovery. Check the original session before continuing. No prompt was replayed.',
+          { cause: error },
+        )
+      }
+      throw new Error(reason + 'Previous runtime resumed the session.', { cause: error })
+    }
+  }
+
+  async #stopRuntime(agent: Agent) {
+    await this.#host.kill(agent.terminal)
+    for (let i = 0; i < 100; i++) {
+      if (agent.state === 'finished') return
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    throw new Error('Exit not confirmed. Check the session before retrying.')
+  }
+
+  async #restoreRuntime(before: AgentView, release: Release | null, previousOptions?: unknown[], probeCodex = false) {
+    let resumed: AgentView
+    let retried = false
+    try {
+      resumed = await this.#resume(before.id, release, probeCodex ? 'probe' : undefined)
+    } catch (error) {
+      if (!probeCodex || !(error instanceof CodexModeMismatch)) throw error
+      const failed = this.#find(before.id)
+      if (failed.sessionId !== before.sessionId || !(await failed.confirmsCodexDefaults())) throw error
+      await this.#stopRuntime(failed)
+      retried = true
+      resumed = await this.#resume(before.id, release, 'retry')
+    }
+    if (resumed.sessionId !== before.sessionId) throw new Error('Session changed')
+    const agent = this.#find(before.id)
+    if (retried && !agent.plainCodex('2.16.1')) throw new CodexModeMismatch()
+    const detail = previousOptions && (await agent.checkClaudeCatalog(previousOptions))
+    if (before.mode && before.mode !== agent.mode) await agent.setMode(before.mode)
+    // A model change can reset effort, so restore effort last. Do not copy model defaults
+    // resolved by a newer adapter back to their previous version.
+    for (const category of ['model', 'thought_level']) {
+      const option = before.options.find((o) => isJson(o) && (o.category === category || o.id === category))
+      if (!isJson(option) || typeof option.id !== 'string' || typeof option.currentValue !== 'string') continue
+      const now = agent.options.find((o) => isJson(o) && o.id === option.id)
+      if (!isJson(now)) throw new Error('Session option unavailable')
+      if (now.currentValue !== option.currentValue) await agent.setOption(option.id, option.currentValue)
+    }
+    if (retried) {
+      if (!agent.plainCodex('2.16.1')) throw new CodexModeMismatch()
+      return 'Session resumed with the previous Codex Auto review permissions.'
+    }
+    return detail
+  }
+
   /** Starts a finished agent anew in a new terminal, with the same files, and loads its session. */
   async resume(id: string): Promise<AgentView> {
+    this.#assertFree(id)
+    return this.#resume(id)
+  }
+
+  async #resume(id: string, requested?: Release | null, codex?: 'probe' | 'retry'): Promise<AgentView> {
     const old = this.#find(id)
     if (old.state !== 'finished')
       throw new AgentError(409, 'TERMINALS_AGENT_RUNNING', `agent "${id}" is running; nothing to resume`)
@@ -2387,33 +2920,44 @@ export class Agents {
     const adapter = this.#adapters[old.kind]
     if (session === undefined || adapter === undefined)
       throw new AgentError(409, 'TERMINALS_AGENT_NO_SESSION', `agent "${id}" has no session to load`)
-    const run = launch(adapter, old.workspace, old.cwd, await this.#host.home(old.on))
+    const place = this.#runtimeTarget(old)
+    const release = requested === null ? undefined : (requested ?? (place && (await this.#runtimes.active(place))))
+    const run = launch(
+      place && release ? managed(adapter, place.kind, release) : adapter,
+      old.workspace,
+      old.cwd,
+      await this.#host.home(old.on),
+    )
     const terminal = await this.#host.run({
       argv: ['/bin/sh', '-c', SCRIPT, 'argus-agent', old.dir, ...run.argv],
       cwd: run.cwd,
-      env: run.env,
+      env: codex === 'retry' ? { ...run.env, INITIAL_AGENT_MODE: 'agent' } : run.env,
       ...(old.on !== undefined && { on: old.on }),
       name: terminalName(old.name, id),
-      labels: labelsOf(old),
+      labels: { ...labelsOf(old), ...(release && { [LABEL_RUNTIME]: tag(release) }) },
     })
     old.close()
     await this.#host.remove(old.terminal).catch(() => undefined)
     // The new run reads the same files: the entries come back from them, then the session is loaded.
-    const agent = this.#make({
-      id,
-      kind: old.kind,
-      name: old.name,
-      cwd: old.cwd,
-      dir: old.dir,
-      terminal,
-      state: 'starting',
-      workspace: old.workspace,
-      seen: old.seen,
-      snooze: old.snooze,
-      topic: old.topic,
-      topics: old.topics,
-      recap: old.recap,
-    })
+    const agent = this.#make(
+      {
+        id,
+        kind: old.kind,
+        name: old.name,
+        cwd: old.cwd,
+        dir: old.dir,
+        terminal,
+        state: 'starting',
+        workspace: old.workspace,
+        seen: old.seen,
+        snooze: old.snooze,
+        topic: old.topic,
+        topics: old.topics,
+        recap: old.recap,
+      },
+      old.on,
+    )
+    agent.runtime = release
     try {
       await agent.load()
     } catch (err) {
@@ -2423,15 +2967,34 @@ export class Agents {
       await this.#host.kill(terminal).catch(() => undefined)
       throw new AgentError(502, 'TERMINALS_AGENT_FAILED', `agent "${id}" could not be read: ${agent.error}`)
     }
-    await this.#begin(agent, session, agent.systemPrompt())
+    await this.#begin(agent, session, agent.systemPrompt(), codex === 'probe')
+    if (agent.localCodex) {
+      // Loading a conversation in a fresh adapter resets its mode. Never apply the new-session
+      // default here, or an older restricted session would gain access on resume.
+      // A switch and its rollback use the original snapshot, never the mode of a failed attempt.
+      if (
+        requested === undefined &&
+        old.mode !== undefined &&
+        old.mode !== agent.mode &&
+        (old.mode !== FULL_ACCESS || agent.mode === 'agent')
+      )
+        await this.#kindMode(agent, old.kind, old.mode)
+      agent.modeReady()
+    }
     return agent.view()
   }
 
-  async prompt(id: string, words: string, images: PromptImage[] = [], files: PromptFile[] = []): Promise<AgentView> {
+  async prompt(
+    id: string,
+    words: string,
+    images: PromptImage[] = [],
+    files: PromptFile[] = [],
+    signal?: AbortSignal,
+  ): Promise<AgentView> {
     if (words === '' && images.length === 0 && files.length === 0)
       throw new AgentError(400, 'TERMINALS_AGENT_EMPTY', 'a prompt needs words, an image or a file')
     const agent = this.#live(id)
-    await agent.prompt(words, images, files)
+    await agent.prompt(words, images, files, signal)
     // Who writes to an agent has read it: what it said before this prompt is seen.
     if (agent.see()) this.#keep(agent)
     return agent.view()
@@ -2473,6 +3036,10 @@ export class Agents {
       throw new AgentError(409, 'TERMINALS_AGENT_NOT_WAITING', `agent "${id}" waits for nothing to put off`)
     this.#keep(agent)
     return agent.view()
+  }
+
+  advance(id: string, token: string): void {
+    this.#live(id).advance(token)
   }
 
   cancel(id: string): AgentView {
@@ -2573,6 +3140,7 @@ export class Agents {
   }
 
   async kill(id: string): Promise<AgentView> {
+    this.#assertFree(id)
     const agent = this.#find(id)
     await this.#host.kill(agent.terminal)
     await agent.readMore()
@@ -2580,6 +3148,7 @@ export class Agents {
   }
 
   async remove(id: string): Promise<void> {
+    this.#assertFree(id)
     const agent = this.#find(id)
     if (agent.state !== 'finished')
       throw new AgentError(409, 'TERMINALS_AGENT_RUNNING', `agent "${id}" is running; kill it first`)
@@ -2594,13 +3163,17 @@ export class Agents {
     // Its files go too: the conversation is the journal's to keep (and the files grow to hundreds of MB).
     if (AGENT_DIR.test(agent.dir)) await this.#host.forget(agent.dir, agent.on).catch(() => undefined)
     else this.#log.warn({ agent: id, dir: agent.dir }, 'an agent folder of an unknown shape kept')
+    this.#jobs.delete(id)
     this.#agents.delete(id)
     this.#unnamed.delete(id)
     this.#emit({ type: 'removed', agent: id })
   }
 
   #live(id: string): Agent {
+    this.#assertFree(id)
     const agent = this.#find(id)
+    if (agent.selectingMode && agent.state !== 'finished')
+      throw new AgentError(409, 'TERMINALS_AGENT_STARTING', 'the agent is still selecting its mode')
     if (agent.state === 'finished')
       throw new AgentError(409, 'TERMINALS_AGENT_ENDED', `agent "${id}" has ended; agent.resume starts it again`)
     return agent
@@ -2615,6 +3188,7 @@ export class Agents {
   ): Promise<string | undefined> {
     const agent = this.#find(id)
     await agent.load()
+    this.#assertFree(id)
     return agent.ask(title, options, signal)
   }
 

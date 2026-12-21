@@ -58,11 +58,44 @@ const remember = (sessionId: string, turn: Turn) => {
 }
 
 // Settings, as ACP configOptions: a model and an effort, kept per run.
+const codex = process.env.FAKE_ACP_CODEX_MODE
+const migration = process.env.FAKE_CODEX_SWITCH
+const managed = migration && !!process.env.CODEX_PATH
+const retry = managed && process.env.INITIAL_AGENT_MODE === 'agent'
+const configured = managed && (migration === 'custom' || (retry && migration === 'changed'))
+const builtins = ['agent', 'agent-full-access', 'workspace-write', 'read-only']
+const presets = (
+  migration && !codex?.startsWith('permission-profile:') ? builtins : [...builtins, 'permission-profile:review']
+).map((id) => ({
+  id,
+  name: id,
+  ...(id === 'workspace-write' && {
+    description: configured
+      ? 'Edit files allowed by the configured sandbox and ask for approval when required.'
+      : 'Edit workspace files; ask before writing outside the workspace or accessing the network.',
+  }),
+}))
+const catalog = process.env.FAKE_ACP_CATALOG
+let loaded: Json | undefined
+let closed = false
+let fresh = false
 const options = {
+  mode: codex ?? 'default',
   model: 'default',
   effort: 'medium',
 }
-const configOptions = () => [
+const configOptions = (latest = fresh) => [
+  ...(codex
+    ? [
+        {
+          id: 'mode',
+          category: 'mode',
+          type: 'select',
+          currentValue: options.mode,
+          options: presets.map(({ id, ...row }) => ({ value: id, ...row })),
+        },
+      ]
+    : []),
   {
     id: 'model',
     name: 'Model',
@@ -71,8 +104,9 @@ const configOptions = () => [
     currentValue: options.model,
     options: [
       { value: 'default', name: 'Default' },
-      { value: 'opus', name: 'Opus' },
-      { value: 'sonnet', name: 'Sonnet' },
+      { value: 'opus', name: latest ? 'Opus 2.0' : 'Opus' },
+      { value: latest && catalog === 'different' ? 'other' : 'sonnet', name: 'Sonnet' },
+      ...(latest ? [{ value: 'previous', name: 'Opus' }] : []),
     ],
   },
   {
@@ -86,11 +120,13 @@ const configOptions = () => [
 ]
 
 const MODES = {
-  currentModeId: 'default',
-  availableModes: [
-    { id: 'default', name: 'Default' },
-    { id: 'auto', name: 'Auto' },
-  ],
+  currentModeId: options.mode,
+  availableModes: codex
+    ? presets
+    : [
+        { id: 'default', name: 'Default' },
+        { id: 'auto', name: 'Auto' },
+      ],
 }
 
 // Requests this agent sent, waiting for the client's answer.
@@ -416,13 +452,21 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         id,
         result: {
           protocolVersion: 1,
+          ...(migration && {
+            agentInfo: {
+              name: '@agentclientprotocol/codex-acp',
+              version: managed ? '2.16.1' : migration === 'unknown' ? '2.13.0' : '2.14.0',
+            },
+          }),
           agentCapabilities: {
             loadSession: true,
+            ...(catalog && { sessionCapabilities: { options: {}, close: {}, resume: {} } }),
             ...(process.env.FAKE_ACP_MCP === '1' && { mcpCapabilities: { acp: true } }),
             ...(process.env.FAKE_ACP_PLAIN !== '1' && { promptCapabilities: { image: true, embeddedContext: true } }),
           },
           authMethods: [],
-          ...(process.env.FAKE_ACP_PLAIN !== '1' && { _meta: { steering: { supported: true } } }),
+          ...(process.env.FAKE_ACP_PLAIN !== '1' &&
+            process.env.FAKE_ACP_NO_STEERING !== '1' && { _meta: { steering: { supported: true } } }),
         },
       })
       break
@@ -447,6 +491,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       })
       break
     case 'session/load': {
+      loaded = params
+      fresh = catalog === 'current'
       states = statesOf(params)
       instructions = instructionsOf(params)
       mcpServers = mcpServersOf(params)
@@ -455,12 +501,54 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         update(sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: past.prompt } })
         chunk(sessionId, past.reply)
       }
-      send({ id, result: { modes: MODES } })
+      if (managed && migration !== 'normal' && (!retry || migration === 'twice')) {
+        send({
+          id,
+          error: {
+            code: migration === 'other' ? -32603 : -32600,
+            message: 'Invalid request: The session permissions do not match an available mode.',
+          },
+        })
+        break
+      }
+      send({ id, result: { modes: MODES, ...((catalog ?? migration) && { configOptions: configOptions() }) } })
+      break
+    }
+    case 'session/options': {
+      if (!loaded || params.cwd !== loaded.cwd || 'sessionId' in params || catalog === 'error') {
+        send({ id, error: { code: -32602, message: 'Options unavailable' } })
+        break
+      }
+      if (migration) {
+        send({ id, result: { modes: MODES, configOptions: configOptions() } })
+        break
+      }
+      if (catalog === 'late') {
+        fresh = true
+        update(String(loaded.sessionId), { sessionUpdate: 'config_option_update', configOptions: configOptions() })
+      }
+      if (catalog === 'busy') stateIs(String(loaded.sessionId), 'running')
+      send({ id, result: { configOptions: configOptions(catalog !== 'same') } })
+      break
+    }
+    case 'session/close': {
+      closed = !!loaded && params.sessionId === loaded.sessionId
+      send({ id, result: {} })
+      break
+    }
+    case 'session/resume': {
+      if (!closed || JSON.stringify(params) !== JSON.stringify(loaded) || catalog === 'failed') {
+        send({ id, error: { code: -32602, message: 'Cannot resume' } })
+        break
+      }
+      closed = false
+      fresh = catalog !== 'stale'
+      send({ id, result: { sessionId: params.sessionId, modes: MODES, configOptions: configOptions() } })
       break
     }
     case 'session/set_config_option': {
       const key = String(params.configId)
-      if (key !== 'model' && key !== 'effort') {
+      if (key !== 'model' && key !== 'effort' && !(codex && key === 'mode')) {
         send({ id, error: { code: -32602, message: `no option ${key}` } })
         break
       }
@@ -472,7 +560,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       break
     }
     case 'session/set_mode':
-      update(String(params.sessionId), { sessionUpdate: 'current_mode_update', currentModeId: params.modeId })
+      if (codex) {
+        options.mode = String(params.modeId)
+        update(String(params.sessionId), { sessionUpdate: 'config_option_update', configOptions: configOptions() })
+      } else update(String(params.sessionId), { sessionUpdate: 'current_mode_update', currentModeId: params.modeId })
       send({ id, result: {} })
       break
     case 'session/prompt': {

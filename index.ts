@@ -54,6 +54,12 @@ export const settings = Type.Object(
       default: 1000,
       description: 'How long to wait between tries to reach herdr-core while it is not there.',
     }),
+    localCodexFullAccess: Type.Boolean({
+      default: false,
+      description:
+        'On this Mac, default new local Codex sessions to agent-full-access (unrestricted files and network without approval). Explicit modes take precedence. Excludes remote machines and workspaces.',
+      examples: [false],
+    }),
     agents: Type.Record(
       Type.String({ pattern: '^[a-z][a-z0-9-]{0,49}$' }),
       Type.Object(
@@ -416,6 +422,7 @@ const terminals: ArgusModule<TerminalsApi, TerminalsSettings> = async (app, conf
         }),
       ),
     config.recapEvery,
+    process.platform === 'darwin' && config.localCodexFullAccess,
   )
   app.addHook('onClose', async () => {
     agents.close()

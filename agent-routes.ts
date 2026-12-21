@@ -1,6 +1,6 @@
 // The routes of the agents (agents.ts): POST /api/terminals/agent.<verb> and the agent.events WebSocket, and the
 // AgentHost that reaches herdr-core through this module's own connection.
-import { STATUS_CODES } from 'node:http'
+import { STATUS_CODES, type ServerResponse } from 'node:http'
 
 import { Type } from '@fastify/type-provider-typebox'
 import type { TSchema } from '@fastify/type-provider-typebox'
@@ -197,6 +197,8 @@ const AgentView = Type.Object(
         images: Type.Integer({ description: 'How many pictures go with it.' }),
         files: Type.Integer({ description: 'How many files go with it.' }),
         at: Type.String({ description: 'When it was sent to the server.' }),
+        advanceToken: Type.Optional(Type.String({ description: 'Pass the first held item’s token to agent.advance.' })),
+        advancing: Type.Optional(Type.Boolean({ description: 'The current turn is already being interrupted.' })),
       }),
       {
         description:
@@ -420,15 +422,115 @@ function refuse(reply: { code(status: number): { send(body: unknown): unknown } 
   throw err
 }
 
+// A caller that left while Pi waited for DNS must not cause a late send on reconnect.
+function disconnect(response: ServerResponse): AbortSignal {
+  const controller = new AbortController()
+  response.once('close', () => {
+    controller.abort()
+  })
+  return controller.signal
+}
+
 function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
   const errors = { '4xx': refusal, '5xx': refusal }
+  const version = Type.String({ pattern: '^[0-9]{1,6}[.][0-9]{1,6}[.][0-9]{1,6}$' })
+  const release = Type.Object({ client: version, acp: version }, { additionalProperties: false })
+  const runtimeCommand = Type.Union([Type.Literal('update'), Type.Literal('restart')])
+  const runtime = Type.Object({
+    agent: AgentId,
+    name: Type.String(),
+    terminal: Type.String(),
+    kind: Type.String(),
+    on: Type.Optional(Type.String()),
+    workspace: Type.Optional(Type.String()),
+    managed: Type.Boolean(),
+    from: Type.Optional(Type.Partial(release)),
+    to: Type.Optional(release),
+    action: Type.Optional(Type.Union([runtimeCommand, Type.Literal('current')])),
+    ready: Type.Boolean(),
+    available: Type.Boolean(),
+    phase: Type.Optional(Type.String()),
+    detail: Type.Optional(Type.String()),
+    problem: Type.Optional(Type.String()),
+  })
+  app.get(
+    '/runtime.updates',
+    {
+      schema: {
+        description:
+          'Check each Claude Code, Codex or Pi session against the client and ACP pair in its own environment. The action says whether to update or restart, independently of readiness. Unmanaged versions are estimates.',
+        querystring: Type.Object({ refresh: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
+        response: {
+          200: Type.Object(
+            { runtimes: Type.Array(runtime) },
+            {
+              examples: [
+                {
+                  runtimes: [
+                    {
+                      agent: 'a1b2c3d4',
+                      terminal: 't1',
+                      name: 'review',
+                      kind: 'claude',
+                      managed: false,
+                      from: { client: '2.1.331', acp: '0.112.0' },
+                      to: { client: '2.1.354', acp: '0.119.0' },
+                      action: 'restart',
+                      ready: true,
+                      available: true,
+                    },
+                  ],
+                },
+              ],
+            },
+          ),
+          ...errors,
+        },
+      },
+    },
+    // oxlint-disable-next-line oxc/no-async-endpoint-handlers -- Fastify awaits the handler.
+    async (request) => ({ runtimes: await agents.runtimeUpdates(request.query.refresh) }),
+  )
+
+  app.post(
+    '/runtime.update',
+    {
+      schema: {
+        description:
+          'Confirm the action and versions from runtime.updates for one idle agent. An update can install and activate the pair, while a restart only resumes on the verified active pair and fails if it changed.',
+        body: Type.Object(
+          {
+            agent: AgentId,
+            terminal: Type.String({ minLength: 1, maxLength: 500 }),
+            to: release,
+            action: Type.Optional(runtimeCommand),
+          },
+          {
+            additionalProperties: false,
+            examples: [
+              { agent: 'a1b2c3d4', terminal: 't1', action: 'restart', to: { client: '2.1.354', acp: '0.119.0' } },
+            ],
+          },
+        ),
+        response: { 202: Type.Object({ accepted: Type.Boolean() }, { examples: [{ accepted: true }] }), ...errors },
+      },
+    },
+    async (request, reply) => {
+      try {
+        const { agent, terminal, to, action } = request.body
+        return await reply.code(202).send(agents.updateRuntime(agent, terminal, to, action))
+      } catch (error) {
+        return refuse(reply, error)
+      }
+    },
+  )
 
   app.post(
     '/agent.start',
     {
       schema: {
         description:
-          "Start an agent that speaks ACP (the Agent Client Protocol) in a new herdr-core terminal, here or on a machine (on), and open its session. kind names an adapter of the settings (claude, codex, ...). Answers once the session is open; prompt, when given, is sent as the first prompt. The agent outlives the Argus server: its terminal is herdr-core's, and its messages are kept beside it, in ~/.local/state/argus-agents/<id>/ on its machine.",
+          "Start an agent that speaks ACP (the Agent Client Protocol) in a new herdr-core terminal, here or on a machine (on), and open its session. kind names an adapter of the settings (claude, codex, ...). Answers once the session is open; prompt, when given, is sent as the first prompt, with the same DNS wait as agent.prompt. The agent outlives the Argus server: its terminal is herdr-core's, and its messages are kept beside it, in ~/.local/state/argus-agents/<id>/ on its machine.",
         body: Type.Object(
           {
             kind: Type.String({ minLength: 1, maxLength: 50 }),
@@ -448,7 +550,13 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
               }),
             ),
             name: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
-            mode: Type.Optional(Type.String({ minLength: 1, maxLength: 100, description: 'A mode the agent offers.' })),
+            mode: Type.Optional(
+              Type.String({
+                minLength: 1,
+                maxLength: 100,
+                description: 'A mode the agent offers. An explicit choice takes precedence over localCodexFullAccess.',
+              }),
+            ),
             prompt: Type.Optional(Type.String({ minLength: 1, maxLength: 1_000_000 })),
             options: Type.Optional(
               Type.Record(
@@ -488,7 +596,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     },
     async (request, reply) => {
       try {
-        return { agent: await agents.start(request.body) }
+        return { agent: await agents.start(request.body, disconnect(reply.raw)) }
       } catch (err) {
         return refuse(reply, err)
       }
@@ -591,7 +699,7 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     {
       schema: {
         description:
-          "Send a prompt: words, pictures (images, for an agent whose images is true), files (embedded resources, for an agent whose files is true), or any of them together; answers at once, while the turn runs. The answer comes over agent.events, or agent.get, and the turn's end as an entry {kind:\"turn\"}. The entry of the prompt keeps the pictures' and files' type and size, not their contents; agent.image gives a picture. While a turn is on, an agent whose steering is true takes the prompt into that turn (it reads it between its steps, and the prompt's entry comes once it has), and the answer waits till the agent says it took it: 504 TERMINALS_AGENT_NOT_TAKEN when it says nothing in 15 s. An agent without steering keeps the prompt (held of the agent) and starts a turn with it when the one that is on ends; its entry comes then. 409 TERMINALS_AGENT_BUSY only when 20 prompts wait already.",
+          "Send a prompt: words, pictures (images, for an agent whose images is true), files (embedded resources, for an agent whose files is true), or any of them together; answers at once, while the turn runs. The answer comes over agent.events, or agent.get, and the turn's end as an entry {kind:\"turn\"}. The entry of the prompt keeps the pictures' and files' type and size, not their contents; agent.image gives a picture. While a turn is on, an agent whose steering is true takes the prompt into that turn (it reads it between its steps, and the prompt's entry comes once it has), and the answer waits till the agent says it took it: 504 TERMINALS_AGENT_NOT_TAKEN when it says nothing in 15 s. An agent without steering keeps the prompt (held of the agent) and starts a turn with it when the one that is on ends; its entry comes then. 409 TERMINALS_AGENT_BUSY only when 20 prompts wait already. Local Pi with openai-codex waits up to 90 s for DNS before a new turn. 503 TERMINALS_AGENT_DNS means nothing was sent.",
         body: Type.Object(
           {
             agent: AgentId,
@@ -665,9 +773,35 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
     async (request, reply) => {
       try {
         const { agent, text, images, files } = request.body
-        return { agent: await agents.prompt(agent, text, images, files) }
+        return { agent: await agents.prompt(agent, text, images, files, disconnect(reply.raw)) }
       } catch (err) {
         return refuse(reply, err)
+      }
+    },
+  )
+
+  app.post(
+    '/agent.advance',
+    {
+      schema: {
+        description:
+          'Interrupt the current turn and keep all queued prompts, including attachments. The oldest starts when the turn ends, followed by one turn per prompt in order.',
+        body: Type.Object(
+          { agent: AgentId, advanceToken: Type.String({ pattern: '^[a-f0-9]{32}$', maxLength: 32 }) },
+          {
+            additionalProperties: false,
+            examples: [{ agent: 'a1b2c3d4', advanceToken: '0123456789abcdef0123456789abcdef' }],
+          },
+        ),
+        response: { 202: Type.Object({ accepted: Type.Boolean() }, { examples: [{ accepted: true }] }), ...errors },
+      },
+    },
+    async (request, reply) => {
+      try {
+        agents.advance(request.body.agent, request.body.advanceToken)
+        return await reply.code(202).send({ accepted: true })
+      } catch (error) {
+        return refuse(reply, error)
       }
     },
   )

@@ -5,18 +5,23 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
+import dns from 'node:dns/promises'
 import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, test } from 'node:test'
 
-import type { FastifyInstance } from 'fastify'
+import { Type, type TypeBoxTypeProvider } from '@fastify/type-provider-typebox'
+import websocket from '@fastify/websocket'
+import Fastify, { type FastifyInstance } from 'fastify'
 
 import { buildServer } from '../../../src/server.ts'
 import { auth, onlyModules, testConfig, TOKEN, within } from '../../../test/helpers.ts'
+import { agentRoutes } from '../agent-routes.ts'
 import { Agents } from '../agents.ts'
 import type { AgentError, AgentEvent, AgentHost, Entry, TerminalFacts } from '../agents.ts'
 import { OUT_FILTER } from '../out-filter.ts'
 import type { Exchange, RecapMaker } from '../recaps.ts'
+import { runtimeAction, Runtimes, tag } from '../runtimes.ts'
 import type { Attachment } from '../streams.ts'
 import type { TopicAsk, TopicMaker } from '../topics.ts'
 import { fakeHc } from './fake-hc.ts'
@@ -48,9 +53,9 @@ function localHost(root: string): AgentHost & { children: Map<string, Running> }
   let next = 0
   return {
     children,
-    run: async ({ argv, cwd, env, name, labels }) => {
+    run: async ({ argv, cwd, env, name, labels, on }) => {
       next += 1
-      const address = `t${String(next)}`
+      const address = `${on ? on + '/' : ''}t${String(next)}`
       const [program = '', ...rest] = argv
       // Its own process group, as a terminal's: the script ends the group when the agent is done.
       const child = spawn(program, rest, { cwd, env: { ...process.env, ...env, FAKE_ACP_DIR: root }, detached: true })
@@ -162,7 +167,9 @@ function setup(): {
       host,
       {
         fake: { argv: [process.execPath, FAKE] },
+        queue: { argv: [process.execPath, FAKE], env: { FAKE_ACP_NO_STEERING: '1' } },
         plain: { argv: [process.execPath, FAKE], env: { FAKE_ACP_PLAIN: '1' } },
+        pi: { argv: [process.execPath, FAKE], env: { FAKE_ACP_PLAIN: '1' } },
         tools: { argv: [process.execPath, FAKE], env: { FAKE_ACP_MCP: '1' } },
       },
       quiet,
@@ -225,6 +232,94 @@ test('an agent opens a session, answers a prompt and ends its turn, with events 
   assert.ok(events.some((e) => e.type === 'entry' && e.entry.kind === 'turn'))
 })
 
+const piOptions = { model: 'openai-codex/test' }
+const address = { address: '127.0.0.1', family: 4 }
+
+test('Pi retries only DNS, then sends each prompt once in order, checking a held prompt at dispatch', async (t) => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'pi', cwd: root, options: piOptions })
+  let checks = 0
+  t.mock.method(dns, 'lookup', async (host: string) => {
+    assert.equal(host, 'chatgpt.com')
+    checks++
+    if (checks === 1) throw new Error('ENOTFOUND')
+    return address
+  })
+  const first = manager.prompt(id, 'first')
+  assert.equal((await manager.get(id)).agent.doing, 'waiting for DNS')
+  const queued = await manager.prompt(id, 'second')
+  assert.deepEqual(
+    queued.held.map((entry) => entry.text),
+    ['second'],
+  )
+  assert.deepEqual(await entriesOf(manager, id), [])
+  await within(first, WAIT_MS, 'DNS recovered')
+  await until(
+    async () => (await entriesOf(manager, id)).filter((entry) => entry.kind === 'turn').length === 2,
+    'two turns',
+  )
+  assert.equal(checks, 3)
+  assert.deepEqual(
+    (await entriesOf(manager, id)).filter((entry) => entry.kind === 'user').map((entry) => entry.text),
+    ['first', 'second'],
+  )
+})
+
+test('a hung lookup expires at 90 seconds and a late answer cannot send a prompt', async (t) => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'pi', cwd: root, options: piOptions })
+  const pending = Promise.withResolvers<typeof address>()
+  t.mock.method(dns, 'lookup', () => pending.promise)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const refused = assert.rejects(manager.prompt(id, 'expired'), { statusCode: 503, code: 'TERMINALS_AGENT_DNS' })
+  t.mock.timers.tick(89_999)
+  assert.equal((await manager.get(id)).agent.busy, true)
+  t.mock.timers.tick(1)
+  await refused
+  t.mock.timers.reset()
+  pending.resolve(address)
+  await manager.prompt(id, 'new')
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'the new turn ended')
+  assert.deepEqual(
+    (await entriesOf(manager, id)).filter((entry) => entry.kind === 'user').map((entry) => entry.text),
+    ['new'],
+  )
+})
+
+test('cancellation and a disconnected caller both stop pending DNS before dispatch', async (t) => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'pi', cwd: root, options: piOptions })
+  const pending = Promise.withResolvers<typeof address>()
+  t.mock.method(dns, 'lookup', () => pending.promise)
+  const first = manager.prompt(id, 'cancel')
+  await manager.prompt(id, 'held')
+  manager.cancel(id)
+  await assert.rejects(first, { code: 'TERMINALS_AGENT_CANCELLED' })
+  const caller = new AbortController()
+  const second = manager.prompt(id, 'left', [], [], caller.signal)
+  caller.abort()
+  await assert.rejects(second, { code: 'TERMINALS_AGENT_CANCELLED' })
+  pending.resolve(address)
+  const { agent, entries } = await manager.get(id)
+  assert.equal(agent.busy, false)
+  assert.deepEqual(agent.held, [])
+  assert.deepEqual(entries, [])
+})
+
+test('only Pi on the Codex subscription checks DNS, including an initial prompt', async (t) => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const lookup = t.mock.method(dns, 'lookup', async () => address)
+  await manager.start({ kind: 'plain', cwd: root, options: piOptions, prompt: 'other kind' })
+  await manager.start({ kind: 'pi', cwd: root, options: { model: 'other/test' }, prompt: 'other provider' })
+  assert.equal(lookup.mock.callCount(), 0)
+  await manager.start({ kind: 'pi', cwd: root, options: piOptions, prompt: 'first' })
+  assert.equal(lookup.mock.callCount(), 1)
+})
+
 test('a prompt during a turn of an agent that takes no steering waits for its end, then is a turn of its own', async () => {
   const { root, agents } = setup()
   const manager = agents()
@@ -260,6 +355,82 @@ test('a prompt during a turn of an agent that takes no steering waits for its en
   const after = await manager.get(id)
   assert.deepEqual(after.agent.held, [])
   assert.equal(after.agent.busy, false)
+})
+
+test('advance cancels one turn and delivers the original queue, including attachments, exactly once', async (t) => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const app = Fastify().withTypeProvider<TypeBoxTypeProvider>()
+  t.after(() => app.close())
+  await app.register(websocket)
+  agentRoutes(app, manager, Type.Object({}))
+  const { id } = await manager.start({ kind: 'queue', cwd: root })
+  await manager.prompt(id, 'slow')
+  await until(async () => (await entriesOf(manager, id)).length === 2, 'the first turn started')
+  await manager.prompt(id, 'photo', [{ mimeType: 'image/png', data: 'AA==' }])
+  await manager.prompt(id, 'notes', [], [{ uri: 'file:///a.txt', mimeType: 'text/plain', text: 'sample' }])
+  const list = await app.inject({ method: 'POST', url: '/agent.list', payload: {} })
+  const held = list.json<{ agents: { held: { advanceToken?: string }[] }[] }>().agents[0]?.held
+  const head = held?.[0]?.advanceToken
+  assert.ok(head)
+  const advance = (advanceToken?: string) =>
+    app.inject({ method: 'POST', url: '/agent.advance', payload: { agent: id, advanceToken } })
+  assert.equal((await advance()).statusCode, 400)
+  assert.equal((await advance(held[1]?.advanceToken)).statusCode, 409)
+  const accepted = await advance(head)
+  assert.equal(accepted.statusCode, 202)
+  assert.deepEqual(accepted.json(), { accepted: true })
+  assert.equal((await advance(head)).statusCode, 409)
+  await until(
+    async () => (await entriesOf(manager, id)).filter((entry) => entry.kind === 'turn').length === 3,
+    'each queued prompt had a turn',
+  )
+  const entries = await entriesOf(manager, id)
+  assert.deepEqual(
+    entries.filter((e) => e.kind === 'turn').map((e) => e.stopReason),
+    ['cancelled', 'end_turn', 'end_turn'],
+  )
+  assert.deepEqual(
+    entries.filter((e) => e.kind === 'user').map((e) => e.text),
+    ['slow', 'photo', 'notes'],
+  )
+  assert.deepEqual(
+    entries
+      .filter((e) => e.kind === 'agent')
+      .slice(-2)
+      .map((e) => e.text),
+    ['echo: [image/png]photo', 'echo: [file:///a.txt: sample]notes'],
+  )
+  assert.deepEqual((await manager.get(id)).agent.held, [])
+})
+
+test('advance never interrupts the next turn if the previous one just finished', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'plain', cwd: root })
+  await manager.prompt(id, 'permission please')
+  await until(async () => (await manager.get(id)).agent.pending.length === 1, 'permission')
+  const head = (await manager.prompt(id, 'slow')).held[0]?.advanceToken
+  assert.ok(head)
+  await manager.prompt(id, 'last')
+  manager.decide(id, '#901', 'allow')
+  await until(async () => (await manager.get(id)).agent.held.length === 1, 'the next turn started')
+  assert.throws(
+    () => {
+      manager.advance(id, head)
+    },
+    { code: 'TERMINALS_QUEUE_CHANGED' },
+  )
+  const next = (await manager.get(id)).agent.held[0]?.advanceToken
+  assert.ok(next)
+  manager.advance(id, next)
+  assert.throws(
+    () => {
+      manager.advance(id, next)
+    },
+    { code: 'TERMINALS_QUEUE_CHANGED' },
+  )
+  await until(async () => (await entriesOf(manager, id)).filter((e) => e.kind === 'turn').length === 3, 'all done')
 })
 
 test('cancel drops the prompts that waited for the turn to end', async () => {
@@ -420,6 +591,93 @@ test('an agent that died in its turn is resumed: history once, the lost turn mar
   assert.deepEqual(await entriesOf(later, id), expected)
 })
 
+function codexAgents(host: AgentHost, enabled = true, initial = 'agent', mode?: string) {
+  const adapter = { argv: [process.execPath, FAKE], env: { FAKE_ACP_CODEX_MODE: initial }, mode }
+  const made = new Agents(host, { codex: adapter, other: adapter }, quiet, undefined, undefined, 10, enabled)
+  managers.add(made)
+  return made
+}
+
+test('local Codex defaults before a first prompt, with explicit modes and other hosts left alone', async () => {
+  const { root, host } = setup()
+  const manager = codexAgents(host)
+  const request = { kind: 'codex', cwd: root }
+  const fromNuit = await manager.start({ ...request, instructions: 'test' })
+  assert.equal(fromNuit.mode, 'agent-full-access')
+  assert.equal(current(await manager.option(fromNuit.id, 'model', 'opus'), 'mode'), 'agent-full-access')
+  const peer = await manager.start({ ...request, options: { model: 'opus' }, prompt: 'first' })
+  assert.equal(peer.mode, 'agent-full-access')
+  await until(async () => (await lastTurn(manager, peer.id)) === 'end_turn', 'first prompt')
+  const records = fs
+    .readFileSync(path.join(root, '.local/state/argus-agents', peer.id, 'in.jsonl'), 'utf8')
+    .trim()
+    .split('\n')
+  assert.deepEqual(
+    records.map((line) => JSON.parse(line).method),
+    ['initialize', 'session/new', 'session/set_mode', 'session/set_config_option', 'session/prompt'],
+  )
+  assert.equal((await manager.start({ ...request, mode: 'workspace-write' })).mode, 'workspace-write')
+  assert.equal((await manager.start({ ...request, options: { mode: 'read-only' } })).mode, 'read-only')
+  assert.equal((await manager.start({ ...request, on: 'work' })).mode, 'agent')
+  assert.equal((await manager.start({ ...request, kind: 'other' })).mode, 'agent')
+  assert.equal((await codexAgents(host, false).start(request)).mode, 'agent')
+  assert.equal(
+    (await codexAgents(host, true, 'permission-profile:review').start(request)).mode,
+    'permission-profile:review',
+  )
+  assert.equal((await codexAgents(host, true, 'agent', 'read-only').start(request)).mode, 'read-only')
+})
+
+test('a retained local Codex start with a rejected option ends before its first prompt', async () => {
+  const { root, host } = setup()
+  const manager = codexAgents(host)
+  await assert.rejects(
+    manager.start({ kind: 'codex', cwd: root, options: { unknown: 'bad' }, prompt: 'first', discardFailed: false }),
+    /no option unknown/,
+  )
+  await until(async () => manager.list()[0]?.state === 'finished', 'failed setup ended')
+  const failed = manager.list()[0]
+  assert.ok(failed && failed.error?.includes('no option unknown'))
+  assert.deepEqual(await entriesOf(manager, failed.id), [])
+})
+
+test('Codex restores the last selected mode and session on resume, without changing a live agent on recovery', async () => {
+  const { root, host } = setup()
+  const manager = codexAgents(host)
+  const { id, sessionId } = await manager.start({ kind: 'codex', cwd: root, prompt: 'first' })
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'first turn')
+  const entries = await entriesOf(manager, id)
+  await manager.kill(id)
+  await until(async () => (await manager.get(id)).agent.state === 'finished', 'first exit')
+  const resumed = await manager.resume(id)
+  assert.equal(resumed.mode, 'agent-full-access')
+  assert.equal(resumed.sessionId, sessionId)
+  assert.deepEqual(await entriesOf(manager, id), entries)
+  assert.equal((await manager.option(id, 'mode', 'workspace-write')).mode, 'workspace-write')
+  manager.close()
+  const reattached = codexAgents(host)
+  await reattached.recover()
+  assert.equal((await reattached.get(id)).agent.mode, 'workspace-write')
+  await reattached.kill(id)
+  await until(async () => (await reattached.get(id)).agent.state === 'finished', 'second exit')
+  assert.equal((await reattached.resume(id)).mode, 'workspace-write')
+  assert.equal((await reattached.mode(id, 'read-only')).mode, 'read-only')
+  assert.deepEqual(await entriesOf(reattached, id), entries)
+})
+
+test('enabling the local default never upgrades an older Codex session', async () => {
+  const { root, host } = setup()
+  const previous = codexAgents(host, false)
+  const { id } = await previous.start({ kind: 'codex', cwd: root })
+  previous.close()
+  const now = codexAgents(host)
+  await now.recover()
+  assert.equal((await now.get(id)).agent.mode, 'agent')
+  await now.kill(id)
+  await until(async () => (await now.get(id)).agent.state === 'finished', 'the old session exited')
+  assert.equal((await now.resume(id)).mode, 'agent')
+})
+
 test('an agent in an hvm workspace: hvm exec carries the adapter there, and a restart and a resume keep the workspace', async () => {
   const { host, root, agents } = setup()
   // hvm as the module calls it: exec --stdin NAME -- CMD..., the command run here on this machine.
@@ -463,6 +721,8 @@ test('an agent in an hvm workspace: hvm exec carries the adapter there, and a re
     const resumed = await later.resume(id)
     assert.equal(resumed.workspace, 'box')
     assert.equal(fs.readFileSync(calls, 'utf8').trim().split('\n').length, 2)
+    const isolated = await codexAgents(host).start({ kind: 'codex', cwd: guest, workspace: 'box' })
+    assert.equal(isolated.mode, 'agent')
     await later.prompt(id, 'two')
     await until(async () => (await lastTurn(later, id)) === 'end_turn', 'the second turn ended')
     assert.deepEqual((await entriesOf(later, id)).at(-2), { kind: 'agent', text: 'echo: two' })
@@ -1044,6 +1304,18 @@ test('the routes: the kinds, and refusals in Fastify’s shape', async () => {
   try {
     const post = (method: string, payload: Record<string, unknown>) =>
       app.inject({ method: 'POST', url: `/api/terminals/${method}`, headers: auth, payload })
+    const updates = await app.inject({ method: 'GET', url: '/api/terminals/runtime.updates', headers: auth })
+    assert.equal(updates.statusCode, 200)
+    assert.deepEqual(updates.json(), { runtimes: [] })
+    const update = { agent: 'missing', terminal: 't1', to: { client: '1.2.3', acp: '0.3.2' } }
+    assert.equal((await post('runtime.update', update)).statusCode, 404)
+    assert.equal((await post('runtime.update', { ...update, action: 'current' })).statusCode, 400)
+    assert.equal((await post('runtime.update', { ...update, action: 'restart' })).statusCode, 404)
+    assert.equal((await post('runtime.update', { ...update, to: { client: 'latest', acp: '0.3.2' } })).statusCode, 400)
+    assert.equal(
+      (await app.inject({ method: 'POST', url: '/api/terminals/runtime.update', payload: update })).statusCode,
+      401,
+    )
     const list = await post('agent.list', {})
     assert.equal(list.statusCode, 200)
     assert.deepEqual(list.json(), { agents: [], kinds: ['claude', 'codex', 'grok', 'pi'], places: {} })
@@ -1744,4 +2016,444 @@ test('what an agent wrote between turns stays before the next prompt, as it came
   const older = agents()
   await older.recover()
   assert.deepEqual(await entriesOf(older, id), expected)
+})
+
+// Real launch, worker and ACP replay, but all binaries, downloads, homes and hvm are local fixtures.
+function runtimeFixture(kind: 'claude' | 'codex' | 'pi', broken = false, scenario?: string) {
+  const { root, host } = setup()
+  const bin = path.join(root, 'bin')
+  fs.mkdirSync(bin)
+  const program = kind === 'claude' ? 'claude-agent-acp' : kind + '-acp'
+  const script = (name: string, body: string) => {
+    fs.writeFileSync(path.join(bin, name), '#!/bin/sh\nset -eu\n' + body + '\n', { mode: 0o755 })
+  }
+  script(
+    'hvm',
+    `test "$1" = exec
+shift
+if [ "$1" = --stdin ]; then shift; fi
+test "$1" = box
+shift 2
+exec "$@"`,
+  )
+  script(program, `exec "${process.execPath}" "${FAKE}"`)
+  script(kind, 'echo 1.0.0')
+  script(
+    'npm',
+    `test "$1" = install
+test "$2" = --prefix
+test "$PWD" = "$3"
+echo stage >> "$HOME/actions"
+mkdir -p node_modules/.bin
+for pkg in "$@"; do
+  case "$pkg" in
+    @*/*@*) folder=node_modules/\${pkg%@*}; mkdir -p "$folder"
+      printf '{"version":"%s"}' "\${pkg##*@}" > "$folder/package.json"
+      case "$folder" in
+        */claude-code-*) echo '#!/bin/sh' > "$folder/claude"; echo 'echo 2.0.0' >> "$folder/claude"; chmod +x "$folder/claude" ;;
+        */codex|*/pi-coding-agent) printf '#!/bin/sh\\necho 2.0.0\\n' > node_modules/.bin/${kind}; chmod +x node_modules/.bin/${kind} ;;
+      esac ;;
+  esac
+done
+cat > node_modules/.bin/${program} <<'END'
+#!/bin/sh
+set -eu
+${kind === 'claude' ? 'test "$CLAUDE_CODE_EXECUTABLE" = "$(command -v claude)"' : kind === 'codex' ? 'test "$CODEX_PATH" = "$(command -v codex)"' : 'test "$(pi --version)" = 2.0.0'}
+${broken ? 'exit 1' : `exec "${process.execPath}" "${FAKE}"`}
+END
+chmod +x node_modules/.bin/${program}`,
+  )
+  const env = {
+    HOME: root,
+    PATH: bin + ':/usr/bin:/bin',
+    FAKE_ACP_DIR: root,
+    ...(scenario && kind === 'claude' && { FAKE_ACP_CATALOG: scenario }),
+    ...(scenario &&
+      kind === 'codex' && {
+        CODEX_PATH: '',
+        FAKE_CODEX_SWITCH: scenario,
+        FAKE_ACP_CODEX_MODE: scenario === 'profile' ? 'permission-profile:review' : 'agent',
+      }),
+  }
+  fs.symlinkSync(process.execPath, path.join(bin, 'node'))
+  const calls: string[][] = []
+  const run = host.run.bind(host)
+  host.run = async (params) => run({ ...params, env: { ...params.env, ...env } })
+  host.exec = async (args, on) => {
+    calls.push([on ?? 'local', ...args])
+    const r = spawnSync(args[0] ?? '', args.slice(1), { env, encoding: 'utf8', cwd: root })
+    return { code: r.status ?? -1, output: r.stdout + r.stderr }
+  }
+  const release =
+    scenario && kind === 'codex' ? { client: '0.179.0', acp: '2.16.1' } : { client: '2.0.0', acp: '2.0.0' }
+  const runtimes = new Runtimes(host, async (pkg) => (pkg.endsWith('-acp') ? release.acp : release.client))
+  // The protocol cases exercise ACP. Keep registry and installer processes out of their polling loop.
+  if (scenario) {
+    runtimes.baseline = async () =>
+      kind === 'codex' ? { client: '0.177.3', acp: '2.14.0' } : { client: '1.0.0', acp: '1.0.0' }
+    runtimes.active = async () => undefined
+    runtimes.stage = async (_, pair) => {
+      const modules = path.join(root, '.local/share/argus/runtimes', kind, tag(pair), 'node_modules')
+      fs.mkdirSync(modules, { recursive: true })
+      fs.symlinkSync(bin, path.join(modules, '.bin'))
+    }
+    runtimes.activate = async () => undefined
+  }
+  const manager = new Agents(
+    host,
+    { [kind]: { argv: [program] } },
+    quiet,
+    undefined,
+    undefined,
+    10,
+    scenario === 'workspace-write',
+    runtimes,
+  )
+  managers.add(manager)
+  return { root, host, manager, calls, release, runtimes }
+}
+
+for (const kind of ['claude', 'codex', 'pi'] as const)
+  test('runtime update and resume: ' + kind, async () => {
+    const { root, manager, release, calls } = runtimeFixture(kind)
+    const params = {
+      kind,
+      cwd: root,
+      ...(kind !== 'claude' && { on: 'work' }),
+      ...(kind === 'pi' && { workspace: 'box' }),
+    }
+    const a = await manager.start(params)
+    await manager.option(a.id, 'model', 'opus')
+    await manager.prompt(a.id, 'first')
+    await until(async () => (await lastTurn(manager, a.id)) === 'end_turn', 'first turn')
+    const history = await entriesOf(manager, a.id)
+    const [offer] = await manager.runtimeUpdates()
+    assert.ok(offer?.ready && offer.available)
+    assert.equal(offer.action, 'update')
+    assert.ok(!fs.existsSync(path.join(root, 'actions')))
+    assert.throws(() => manager.updateRuntime(a.id, 'stale', release), /changed/)
+    manager.updateRuntime(a.id, a.terminal, release)
+    assert.throws(() => manager.updateRuntime(a.id, a.terminal, release), /busy/)
+    await until(
+      async () => ['updated', 'failed'].includes((await manager.runtimeUpdates())[0]?.phase ?? ''),
+      'runtime updated',
+    )
+    const [done] = await manager.runtimeUpdates()
+    assert.ok(done)
+    assert.equal(done.phase, 'updated', done.detail ?? '')
+    assert.equal(done.available, false)
+    assert.equal(done.action, 'current')
+    const b = (await manager.get(a.id)).agent
+    assert.equal(b.sessionId, a.sessionId)
+    assert.notEqual(b.terminal, a.terminal)
+    assert.equal(current(b, 'model'), 'opus')
+    assert.deepEqual(await entriesOf(manager, a.id), history)
+    assert.equal(fs.readFileSync(path.join(root, 'actions'), 'utf8'), 'stage\n')
+    assert.equal((await manager.start(params)).state, 'live')
+    assert.ok((await manager.runtimeUpdates()).every((r) => r.managed))
+    assert.ok(calls.every((c) => c[0] === (kind === 'claude' ? 'local' : 'work')))
+    if (kind === 'pi') assert.ok(calls.every((c) => c.slice(1, 5).join(' ') === 'hvm exec box --'))
+  })
+
+for (const scenario of ['expanded', 'late', 'same', 'different', 'current', 'error', 'busy', 'stale', 'failed'])
+  test('runtime Claude model catalog: ' + scenario, async () => {
+    const { root, host, manager, release } = runtimeFixture('claude', false, scenario)
+    const preserve = scenario === 'expanded' || scenario === 'failed'
+    const a = await manager.start({
+      kind: 'claude',
+      cwd: root,
+      ...(preserve && { mode: 'auto', options: { model: 'sonnet', effort: 'max' } }),
+    })
+    await manager.prompt(a.id, 'first')
+    await until(async () => (await lastTurn(manager, a.id)) === 'end_turn', 'first turn')
+    const history = await entriesOf(manager, a.id)
+    manager.updateRuntime(a.id, a.terminal, release, 'update')
+    await until(
+      async () => ['updated', 'failed'].includes((await manager.runtimeUpdates())[0]?.phase ?? ''),
+      'catalog check',
+    )
+    const [job] = await manager.runtimeUpdates()
+    assert.equal(job?.phase, scenario === 'failed' ? 'failed' : 'updated', job?.detail ?? '')
+    const b = (await manager.get(a.id)).agent
+    assert.equal(b.state, 'live')
+    assert.equal(b.sessionId, a.sessionId)
+    assert.equal(b.mode, a.mode)
+    assert.equal(current(b, 'model'), current(a, 'model'))
+    assert.equal(current(b, 'effort'), current(a, 'effort'))
+    assert.equal(b.busy, scenario === 'busy')
+    assert.deepEqual(await entriesOf(manager, a.id), history)
+    const sent = fs.readFileSync(path.join(root, '.local/state/argus-agents', a.id, 'in.jsonl'), 'utf8')
+    const methods = sent
+      .trim()
+      .split('\n')
+      .map((line) => (JSON.parse(line) as { method: string }).method)
+    const reopened = ['expanded', 'failed', 'stale'].includes(scenario)
+    assert.deepEqual(
+      methods.filter((m) => ['session/options', 'session/close', 'session/resume'].includes(m)),
+      [
+        ...(scenario === 'current' ? [] : ['session/options']),
+        ...(reopened ? ['session/close', 'session/resume'] : []),
+      ],
+    )
+    assert.equal(methods.filter((m) => m === 'session/prompt').length, 1)
+    assert.equal(methods.filter((m) => m === 'session/load').length, scenario === 'failed' ? 2 : 1)
+    if (['expanded', 'late', 'current'].includes(scenario)) {
+      assert.deepEqual(choices(b)?.[1], { value: 'opus', name: 'Opus 2.0' })
+      assert.equal(choices(b)?.length, 4)
+    } else assert.deepEqual(choices(b), choices(a))
+    if (scenario === 'stale' || scenario === 'error') assert.match(job.detail ?? '', /catalog/)
+    if (scenario === 'failed') assert.match(job.detail ?? '', /Previous runtime resumed/)
+    if (scenario === 'expanded' || scenario === 'late') {
+      manager.close()
+      const again = new Agents(host, { claude: { argv: ['claude-agent-acp'] } }, quiet)
+      managers.add(again)
+      await again.recover()
+      const recovered = (await again.get(a.id)).agent
+      assert.equal(recovered.sessionId, a.sessionId)
+      assert.deepEqual(recovered.options, b.options)
+      assert.deepEqual(await entriesOf(again, a.id), history)
+    }
+  })
+
+for (const scenario of [
+  'update',
+  'restart',
+  'normal',
+  'other',
+  'twice',
+  'unknown',
+  'profile',
+  'read-only',
+  'workspace-write',
+  'remote',
+  'vm',
+  'custom',
+  'changed',
+])
+  test('runtime Codex permissions: ' + scenario, async () => {
+    const { root, manager, release, host, runtimes } = runtimeFixture('codex', false, scenario)
+    const overrides: (string | undefined)[] = []
+    const run = host.run.bind(host)
+    host.run = async (params) => {
+      overrides.push(params.env.INITIAL_AGENT_MODE)
+      return run(params)
+    }
+    const a = await manager.start({
+      kind: 'codex',
+      cwd: root,
+      ...(scenario === 'remote' && { on: 'work' }),
+      ...(scenario === 'vm' && { workspace: 'box' }),
+      ...(scenario === 'read-only' && { mode: scenario }),
+      ...(scenario === 'workspace-write' && { options: { mode: scenario } }),
+    })
+    await manager.option(a.id, 'model', 'sonnet')
+    await manager.prompt(a.id, 'first')
+    await until(async () => (await lastTurn(manager, a.id)) === 'end_turn', 'first turn')
+    const history = await entriesOf(manager, a.id)
+    const action = scenario === 'restart' ? 'restart' : 'update'
+    if (action === 'restart') {
+      await runtimes.stage({ kind: 'codex' }, release)
+      runtimes.active = async () => release
+      runtimes.verifyActive = async () => undefined
+      runtimes.stage = async () => assert.fail('unexpected installation')
+    }
+    let activated = false
+    runtimes.activate = async () => {
+      activated = true
+    }
+    manager.updateRuntime(a.id, a.terminal, release, action)
+    await until(
+      async () => ['updated', 'failed'].includes((await manager.runtimeUpdates())[0]?.phase ?? ''),
+      'switch finished',
+    )
+    const [job] = await manager.runtimeUpdates()
+    const success = ['update', 'restart', 'normal'].includes(scenario)
+    const retried = ['update', 'restart', 'twice', 'changed'].includes(scenario)
+    assert.equal(job?.phase, success ? 'updated' : 'failed', job?.detail ?? '')
+    if (!success) {
+      assert.match(job.detail ?? '', /Previous runtime resumed/)
+      if (scenario !== 'other') assert.match(job.detail ?? '', /permissions/)
+    }
+    assert.equal(activated, success && action === 'update')
+    assert.deepEqual(overrides, [undefined, undefined, ...(retried ? ['agent'] : []), ...(success ? [] : [undefined])])
+    const b = (await manager.get(a.id)).agent
+    assert.equal(b.state, 'live')
+    assert.equal(b.sessionId, a.sessionId)
+    assert.equal(b.mode, a.mode)
+    assert.equal(current(b, 'mode'), current(a, 'mode'))
+    assert.equal(current(b, 'model'), 'sonnet')
+    assert.deepEqual(await entriesOf(manager, a.id), history)
+    const log = fs.readFileSync(path.join(root, '.local/state/argus-agents', a.id, 'in.jsonl'), 'utf8')
+    const requests = log
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { method: string; params: { sessionId?: string } })
+    assert.equal(requests.filter((m) => m.method === 'session/prompt').length, 1)
+    assert.equal(
+      requests.filter((m) => m.method === 'session/options').length,
+      retried || scenario === 'custom' ? 1 : 0,
+    )
+    assert.deepEqual(
+      requests.filter((m) => m.method === 'session/load').map((m) => m.params.sessionId),
+      overrides.slice(1).map(() => a.sessionId),
+    )
+  })
+
+test('runtime update rolls back if the new adapter cannot load', async () => {
+  const { root, manager, release } = runtimeFixture('claude', true)
+  const a = await manager.start({ kind: 'claude', cwd: root })
+  await manager.prompt(a.id, 'first')
+  await until(async () => (await lastTurn(manager, a.id)) === 'end_turn', 'first turn')
+  const history = await entriesOf(manager, a.id)
+  manager.updateRuntime(a.id, a.terminal, release)
+  await until(async () => (await manager.runtimeUpdates())[0]?.phase === 'failed', 'failed upgrade')
+  assert.match((await manager.runtimeUpdates())[0]?.detail ?? '', /Previous runtime resumed/)
+  const b = (await manager.get(a.id)).agent
+  assert.equal(b.state, 'live')
+  assert.equal(b.sessionId, a.sessionId)
+  assert.deepEqual(await entriesOf(manager, a.id), history)
+  assert.equal(fs.existsSync(path.join(root, '.local/share/argus/runtimes/claude/current')), false)
+})
+
+test('runtime update refuses pending work and unoffered packages before stopping', async () => {
+  const { root, manager, release } = runtimeFixture('claude')
+  const a = await manager.start({ kind: 'claude', cwd: root })
+  manager.updateRuntime(a.id, a.terminal, { ...release, client: '9.0.0' })
+  await until(async () => (await manager.runtimeUpdates())[0]?.phase === 'failed', 'version refused')
+  assert.ok(!fs.existsSync(path.join(root, 'actions')))
+  await manager.prompt(a.id, 'permission')
+  await until(async () => (await manager.get(a.id)).agent.pending.length === 1, 'permission')
+  assert.throws(() => manager.updateRuntime(a.id, a.terminal, release), /busy/)
+  assert.equal((await manager.get(a.id)).agent.terminal, a.terminal)
+})
+
+test('runtime update never interrupts new work during staging', async () => {
+  const { root, host, manager, release } = runtimeFixture('claude')
+  const a = await manager.start({ kind: 'claude', cwd: root })
+  const exec = host.exec.bind(host)
+  const staged = Promise.withResolvers<boolean>()
+  const proceed = Promise.withResolvers<boolean>()
+  host.exec = async (args, on) => {
+    if (args.includes('stage')) {
+      staged.resolve(true)
+      await proceed.promise
+      return { code: 0, output: 'ARGUS_RUNTIME {"ok":true}' }
+    }
+    return exec(args, on)
+  }
+  manager.updateRuntime(a.id, a.terminal, release)
+  await within(staged.promise, WAIT_MS, 'staging')
+  await manager.prompt(a.id, 'permission')
+  await until(async () => (await manager.get(a.id)).agent.pending.length === 1, 'permission')
+  proceed.resolve(true)
+  await until(async () => (await manager.runtimeUpdates())[0]?.phase === 'failed', 'switch refused')
+  const b = (await manager.get(a.id)).agent
+  assert.equal(b.terminal, a.terminal)
+  assert.equal(b.pending.length, 1)
+  assert.equal(b.state, 'live')
+})
+
+test('runtime action compares both components and never reports an uncertain match as current', () => {
+  const pair = { client: '2.0.0', acp: '1.2.0' }
+  const older = { ...pair, acp: '1.1.9' }
+  const newer = { ...pair, client: '2.1.0' }
+  assert.equal(runtimeAction(pair, pair), 'current')
+  assert.equal(runtimeAction(older, pair, older), 'update')
+  assert.equal(runtimeAction(older, pair, pair), 'restart')
+  assert.equal(runtimeAction({ acp: older.acp }, pair, pair), 'restart')
+  assert.notEqual(runtimeAction({ client: pair.client }, pair), 'current')
+  assert.notEqual(runtimeAction({}, pair), 'current')
+  assert.equal(runtimeAction(newer, pair), undefined)
+  assert.equal(runtimeAction(older, pair, newer), undefined)
+})
+
+test('runtime routes install once, then restart only the selected peer on the active pair', async (t) => {
+  const { root, manager, calls, release } = runtimeFixture('codex')
+  const app = Fastify().withTypeProvider<TypeBoxTypeProvider>()
+  t.after(() => app.close())
+  await app.register(websocket)
+  agentRoutes(app, manager, Type.Object({}))
+  const params = { kind: 'codex', cwd: root }
+  const a = await manager.start(params)
+  const b = await manager.start(params)
+  const c = await manager.start(params)
+  const post = (agent: typeof a, action: string) =>
+    app.inject({
+      method: 'POST',
+      url: '/runtime.update',
+      payload: { agent: agent.id, terminal: agent.terminal, to: release, action },
+    })
+  const rows = async () => {
+    const response = await app.inject({ method: 'GET', url: '/runtime.updates' })
+    assert.equal(response.statusCode, 200)
+    return response.json<{ runtimes: Awaited<ReturnType<Agents['runtimeUpdates']>> }>().runtimes
+  }
+  assert.ok((await rows()).every((row) => row.action === 'update' && row.available))
+  assert.equal((await post(a, 'update')).statusCode, 202)
+  await until(async () => (await rows()).some((row) => row.agent === a.id && row.phase === 'updated'), 'installed')
+  await manager.prompt(c.id, 'permission')
+  await until(async () => (await manager.get(c.id)).agent.pending.length === 1, 'permission')
+  calls.length = 0
+  const after = await rows()
+  assert.equal(calls.filter((call) => call.includes('current')).length, 1)
+  assert.equal(after.find((r) => r.agent === a.id)?.action, 'current')
+  const peer = after.find((r) => r.agent === b.id)
+  assert.ok(peer?.action === 'restart' && peer.available && peer.ready)
+  const busy = after.find((r) => r.agent === c.id)
+  assert.ok(busy?.action === 'restart' && busy.available && !busy.ready)
+  assert.equal((await post(c, 'restart')).statusCode, 409)
+  assert.equal((await post(b, 'restart')).statusCode, 202)
+  await until(async () => (await rows()).some((row) => row.agent === b.id && row.phase === 'updated'), 'restarted')
+  const resumed = (await manager.get(b.id)).agent
+  assert.equal(resumed.sessionId, b.sessionId)
+  assert.notEqual(resumed.terminal, b.terminal)
+  assert.equal((await manager.get(c.id)).agent.terminal, c.terminal)
+  assert.equal((await rows()).find((r) => r.agent === b.id)?.action, 'current')
+  assert.ok(calls.some((call) => call.includes('verify')))
+  assert.ok(!calls.some((call) => call.includes('stage') || call.includes('activate')))
+  assert.equal(fs.readFileSync(path.join(root, 'actions'), 'utf8'), 'stage\n')
+})
+
+test('runtime restart checks the active pair on the selected VM and never falls back to installation', async () => {
+  const { root, manager, host, release, calls } = runtimeFixture('pi')
+  const args = { kind: 'pi', cwd: root, on: 'work', workspace: 'box' }
+  const a = await manager.start(args)
+  const b = await manager.start(args)
+  const remote = await manager.start({ kind: 'pi', cwd: root, on: 'work' })
+  const local = await manager.start({ kind: 'pi', cwd: root })
+  const exec = host.exec.bind(host)
+  host.exec = async (argv, on) => {
+    if (argv.includes('current') && (on !== 'work' || argv[0] !== 'hvm'))
+      return { code: 0, output: 'ARGUS_RUNTIME {"release":""}' }
+    return exec(argv, on)
+  }
+  manager.updateRuntime(a.id, a.terminal, release)
+  await until(async () => (await manager.runtimeUpdates()).some((r) => r.phase === 'updated'), 'installed')
+  const rows = await manager.runtimeUpdates()
+  assert.equal(rows.find((r) => r.agent === b.id)?.action, 'restart')
+  for (const other of [remote, local]) assert.equal(rows.find((r) => r.agent === other.id)?.action, 'update')
+  calls.length = 0
+  const base = path.join(root, '.local/share/argus/runtimes/pi')
+  const pointer = path.join(base, 'current')
+  const selected = fs.readFileSync(pointer, 'utf8')
+  const rejected = async () => {
+    manager.updateRuntime(b.id, b.terminal, release, 'restart')
+    await until(
+      async () => (await manager.runtimeUpdates()).some((r) => r.agent === b.id && r.phase === 'failed'),
+      'restart refused',
+    )
+    assert.equal((await manager.get(b.id)).agent.terminal, b.terminal)
+    assert.ok(!calls.some((call) => call.includes('stage') || call.includes('activate')))
+    assert.equal(fs.readFileSync(path.join(root, 'actions'), 'utf8'), 'stage\n')
+  }
+  fs.unlinkSync(pointer)
+  await rejected()
+  fs.writeFileSync(pointer, '2.0.0-1.0.0')
+  await rejected()
+  fs.writeFileSync(pointer, selected)
+  fs.renameSync(path.join(base, selected), path.join(base, 'missing'))
+  const failed = (await manager.runtimeUpdates()).find((r) => r.agent === b.id)
+  assert.ok(failed?.problem && !failed.action && !failed.available)
+  await rejected()
+  assert.ok(calls.every((c) => c[0] === 'work' && c.slice(1, 5).join(' ') === 'hvm exec box --'))
 })
