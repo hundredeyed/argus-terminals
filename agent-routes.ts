@@ -1122,13 +1122,32 @@ function routes(app: ArgusApp, agents: Agents, refusal: TSchema): void {
       schema: {
         description:
           'Start a finished agent again, in a new terminal with the same files (the old terminal is removed), and load its session (session/load): the conversation goes on where it stopped.',
-        body: Type.Object({ agent: AgentId }, { additionalProperties: false, examples: [{ agent: 'a1b2c3d4' }] }),
+        body: Type.Object(
+          {
+            agent: AgentId,
+            codex: Type.Optional(
+              Type.Object(
+                {
+                  mode: Type.Literal('agent-full-access'),
+                  sessionId: Type.String({ minLength: 1, maxLength: 100 }),
+                  terminal: Type.String({ minLength: 1, maxLength: 500 }),
+                },
+                {
+                  additionalProperties: false,
+                  description:
+                    'Explicitly resume this local session with unrestricted files, network and no approvals. Requires localCodexFullAccess and the current terminal and session id.',
+                },
+              ),
+            ),
+          },
+          { additionalProperties: false, examples: [{ agent: 'a1b2c3d4' }] },
+        ),
         response: { 200: Agent, ...errors },
       },
     },
     async (request, reply) => {
       try {
-        return { agent: await agents.resume(request.body.agent) }
+        return { agent: await agents.resume(request.body.agent, request.body.codex) }
       } catch (err) {
         return refuse(reply, err)
       }

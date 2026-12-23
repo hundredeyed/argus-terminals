@@ -533,6 +533,25 @@ The module calls ACP `session/load` with the same session id and restores mode, 
 A failed load triggers an attempt to resume the previous version. No prompts are replayed. A job lives in memory.
 After a lost connection, check the session before retrying. Do not restart the server during an update.
 
+For local Codex sessions, an ACP mode name alone does not establish sandbox permissions.
+On ordinary resume, update, restart and rollback, Argus checks the default local rollout for an
+implicit Auto review session. A conflict between the last turn and the saved thread settings
+blocks recovery with `TERMINALS_CODEX_MODE` (409 on `agent.resume`, details on an update job).
+Only an exact workspace policy match permits one retry per runtime after a mode mismatch.
+This checks the workspace roots, file rules including protected directories, restricted network,
+temporary directories, on-request approval and automatic review. The retry supplies these settings
+to the adapter process through `CODEX_CONFIG` and verifies the effective settings before accepting
+prompts. Missing evidence, extra rules, explicit modes, custom environments and remote or VM
+sessions never get this fallback. A failed rollback is reported separately. Check the original
+session and policy before trying again.
+
+An operator can explicitly change one finished local Codex session to Full Access on a Mac
+with `localCodexFullAccess` enabled. Send `agent.resume` with `agent` and an optional `codex` object
+containing `mode: "agent-full-access"`, `sessionId` and `terminal` from the same agent view.
+This grants unrestricted file and network access without approvals for that session. It requires a
+verified active runtime. Argus checks the loaded mode and thread settings before accepting prompts.
+Omitting `codex` keeps the standard resume behavior. Runtime switching never requests this override.
+
 The target needs Node and npm, access to the npm registry and space for both versions. Package lifecycle scripts
 are disabled. Each user on each machine or hvm guest has separate releases under
 `~/.local/share/argus/runtimes/<kind>/<client>-<adapter>`. Only after a successful resume does the module

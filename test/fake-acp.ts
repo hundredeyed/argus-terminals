@@ -26,6 +26,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import readline from 'node:readline'
 
+import { fixtureId, rollout } from './codex-rollout.ts'
+
 type Json = Record<string, unknown>
 
 const dir = process.env.FAKE_ACP_DIR ?? process.cwd()
@@ -61,7 +63,7 @@ const remember = (sessionId: string, turn: Turn) => {
 const codex = process.env.FAKE_ACP_CODEX_MODE
 const migration = process.env.FAKE_CODEX_SWITCH
 const managed = migration && !!process.env.CODEX_PATH
-const retry = managed && process.env.INITIAL_AGENT_MODE === 'agent'
+const retry = !!process.env.CODEX_CONFIG
 const configured = managed && (migration === 'custom' || (retry && migration === 'changed'))
 const builtins = ['agent', 'agent-full-access', 'workspace-write', 'read-only']
 const presets = (
@@ -80,7 +82,7 @@ let loaded: Json | undefined
 let closed = false
 let fresh = false
 const options = {
-  mode: codex ?? 'default',
+  mode: retry && process.env.CODEX_CONFIG?.includes('danger-full-access') ? 'agent-full-access' : (codex ?? 'default'),
   model: 'default',
   effort: 'medium',
 }
@@ -455,7 +457,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
           ...(migration && {
             agentInfo: {
               name: '@agentclientprotocol/codex-acp',
-              version: managed ? '2.16.1' : migration === 'unknown' ? '2.13.0' : '2.14.0',
+              version: managed ? '2.17.0' : migration === 'unknown' ? '2.13.0' : '2.14.0',
             },
           }),
           agentCapabilities: {
@@ -479,7 +481,15 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       states = statesOf(params)
       instructions = instructionsOf(params)
       mcpServers = mcpServersOf(params)
-      send({ id, result: { sessionId: `s${String(process.pid)}`, modes: MODES, configOptions: configOptions() } })
+      if (migration && migration !== 'missing') rollout(dir, migration)
+      send({
+        id,
+        result: {
+          sessionId: migration ? fixtureId : `s${String(process.pid)}`,
+          modes: MODES,
+          configOptions: configOptions(),
+        },
+      })
       // As claude-agent-acp does: the commands come after the session.
       update(`s${String(process.pid)}`, {
         sessionUpdate: 'available_commands_update',
@@ -501,7 +511,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         update(sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: past.prompt } })
         chunk(sessionId, past.reply)
       }
-      if (managed && migration !== 'normal' && (!retry || migration === 'twice')) {
+      if (
+        (managed || migration === 'rollback' || migration === 'both') &&
+        migration !== 'normal' &&
+        (!retry || migration === 'twice' || migration === 'both' || (managed && migration === 'rollback'))
+      ) {
         send({
           id,
           error: {
@@ -511,6 +525,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         })
         break
       }
+      if (retry && migration) rollout(dir, migration, true)
       send({ id, result: { modes: MODES, ...((catalog ?? migration) && { configOptions: configOptions() }) } })
       break
     }

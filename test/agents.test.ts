@@ -19,11 +19,13 @@ import { auth, onlyModules, testConfig, TOKEN, within } from '../../../test/help
 import { agentRoutes } from '../agent-routes.ts'
 import { Agents } from '../agents.ts'
 import type { AgentError, AgentEvent, AgentHost, Entry, TerminalFacts } from '../agents.ts'
+import { codexEvidence, resumeConfig } from '../codex-permissions.ts'
 import { OUT_FILTER } from '../out-filter.ts'
 import type { Exchange, RecapMaker } from '../recaps.ts'
 import { runtimeAction, Runtimes, tag } from '../runtimes.ts'
 import type { Attachment } from '../streams.ts'
 import type { TopicAsk, TopicMaker } from '../topics.ts'
+import { fixtureId, rollout } from './codex-rollout.ts'
 import { fakeHc } from './fake-hc.ts'
 import type { FakeHc } from './fake-hc.ts'
 
@@ -2085,7 +2087,7 @@ chmod +x node_modules/.bin/${program}`,
     return { code: r.status ?? -1, output: r.stdout + r.stderr }
   }
   const release =
-    scenario && kind === 'codex' ? { client: '0.179.0', acp: '2.16.1' } : { client: '2.0.0', acp: '2.0.0' }
+    scenario && kind === 'codex' ? { client: '0.179.0', acp: '2.17.0' } : { client: '2.0.0', acp: '2.0.0' }
   const runtimes = new Runtimes(host, async (pkg) => (pkg.endsWith('-acp') ? release.acp : release.client))
   // The protocol cases exercise ACP. Keep registry and installer processes out of their polling loop.
   if (scenario) {
@@ -2106,7 +2108,7 @@ chmod +x node_modules/.bin/${program}`,
     undefined,
     undefined,
     10,
-    scenario === 'workspace-write',
+    scenario === 'workspace-write' || scenario === 'full' || scenario === 'false-full',
     runtimes,
   )
   managers.add(manager)
@@ -2229,13 +2231,17 @@ for (const scenario of [
   'vm',
   'custom',
   'changed',
+  'missing',
+  'rollback',
+  'both',
 ])
   test('runtime Codex permissions: ' + scenario, async () => {
     const { root, manager, release, host, runtimes } = runtimeFixture('codex', false, scenario)
     const overrides: (string | undefined)[] = []
     const run = host.run.bind(host)
     host.run = async (params) => {
-      overrides.push(params.env.INITIAL_AGENT_MODE)
+      assert.equal(params.env.INITIAL_AGENT_MODE, undefined)
+      overrides.push(params.env.CODEX_CONFIG)
       return run(params)
     }
     const a = await manager.start({
@@ -2267,17 +2273,26 @@ for (const scenario of [
       'switch finished',
     )
     const [job] = await manager.runtimeUpdates()
-    const success = ['update', 'restart', 'normal'].includes(scenario)
-    const retried = ['update', 'restart', 'twice', 'changed'].includes(scenario)
+    const success = ['update', 'restart', 'normal', 'unknown'].includes(scenario)
+    const retried = ['update', 'restart', 'twice', 'changed', 'unknown', 'rollback', 'both'].includes(scenario)
     assert.equal(job?.phase, success ? 'updated' : 'failed', job?.detail ?? '')
+    const stopped = ['both', 'changed'].includes(scenario)
+    const again = ['both', 'rollback'].includes(scenario)
     if (!success) {
-      assert.match(job.detail ?? '', /Previous runtime resumed/)
+      assert.match(job.detail ?? '', stopped ? /Could not confirm recovery/ : /Previous runtime resumed/)
+      if (stopped) assert.match(job.detail ?? '', /Rollback: .*permissions/)
       if (scenario !== 'other') assert.match(job.detail ?? '', /permissions/)
     }
     assert.equal(activated, success && action === 'update')
-    assert.deepEqual(overrides, [undefined, undefined, ...(retried ? ['agent'] : []), ...(success ? [] : [undefined])])
+    assert.deepEqual(overrides, [
+      undefined,
+      undefined,
+      ...(retried ? [resumeConfig] : []),
+      ...(success || scenario === 'changed' ? [] : [undefined]),
+      ...(again ? [resumeConfig] : []),
+    ])
     const b = (await manager.get(a.id)).agent
-    assert.equal(b.state, 'live')
+    assert.equal(b.state, stopped ? 'finished' : 'live')
     assert.equal(b.sessionId, a.sessionId)
     assert.equal(b.mode, a.mode)
     assert.equal(current(b, 'mode'), current(a, 'mode'))
@@ -2289,14 +2304,97 @@ for (const scenario of [
       .split('\n')
       .map((line) => JSON.parse(line) as { method: string; params: { sessionId?: string } })
     assert.equal(requests.filter((m) => m.method === 'session/prompt').length, 1)
-    assert.equal(
-      requests.filter((m) => m.method === 'session/options').length,
-      retried || scenario === 'custom' ? 1 : 0,
-    )
+    assert.equal(requests.filter((m) => m.method === 'session/options').length, again ? 2 : retried ? 1 : 0)
     assert.deepEqual(
       requests.filter((m) => m.method === 'session/load').map((m) => m.params.sessionId),
       overrides.slice(1).map(() => a.sessionId),
     )
+  })
+
+test('Codex checks the effective policy and refuses ambiguous evidence', async () => {
+  const { root } = setup()
+  for (const scenario of ['git', 'review', 'conflict', 'custom', 'plain']) {
+    const file = rollout(root, scenario)
+    assert.equal(
+      await codexEvidence(root, root, fixtureId),
+      scenario === 'plain' ? 'equivalent' : scenario === 'custom' ? 'custom' : 'conflict',
+    )
+    fs.appendFileSync(file, '{')
+    assert.equal(await codexEvidence(root, root, fixtureId), 'unknown')
+  }
+})
+
+for (const scenario of ['resume', 'conflict', 'twice'])
+  test('ordinary Codex resume: ' + scenario, async () => {
+    const { root, host, manager, runtimes, release } = runtimeFixture('codex', false, scenario)
+    const a = await manager.start({ kind: 'codex', cwd: root })
+    await manager.prompt(a.id, 'first')
+    await until(async () => (await lastTurn(manager, a.id)) === 'end_turn', 'first turn')
+    const history = await entriesOf(manager, a.id)
+    await manager.kill(a.id)
+    await until(async () => (await manager.get(a.id)).agent.state === 'finished', 'first ended')
+    await runtimes.stage({ kind: 'codex' }, release)
+    runtimes.active = async () => release
+    const run = host.run.bind(host)
+    const configs: (string | undefined)[] = []
+    host.run = async (params) => {
+      configs.push(params.env.CODEX_CONFIG)
+      return run(params)
+    }
+    if (scenario === 'resume') {
+      const b = await manager.resume(a.id)
+      assert.equal(b.sessionId, a.sessionId)
+      assert.equal(b.state, 'live')
+      assert.equal(b.mode, 'agent')
+      assert.equal(await codexEvidence(root, root, fixtureId), 'plain')
+    } else {
+      await assert.rejects(manager.resume(a.id), scenario === 'conflict' ? /differ from the last turn/ : /permissions/)
+      assert.equal((await manager.get(a.id)).agent.state, 'finished')
+    }
+    assert.deepEqual(configs, scenario === 'conflict' ? [] : [undefined, resumeConfig])
+    assert.deepEqual(await entriesOf(manager, a.id), history)
+  })
+
+for (const scenario of ['full', 'false-full', 'opt-out', 'remote', 'vm'])
+  test('explicit Codex resume: ' + scenario, async () => {
+    const { root, manager, release, runtimes, host } = runtimeFixture('codex', false, scenario)
+    const a = await manager.start({
+      kind: 'codex',
+      cwd: root,
+      mode: 'agent',
+      ...(scenario === 'vm' && { workspace: 'box' }),
+      ...(scenario === 'remote' && { on: 'work' }),
+    })
+    await manager.kill(a.id)
+    await until(async () => (await manager.get(a.id)).agent.state === 'finished', 'first ended')
+    await runtimes.stage({ kind: 'codex' }, release)
+    runtimes.active = async () => release
+    runtimes.verifyActive = async () => undefined
+    const selection = { sessionId: fixtureId, terminal: a.terminal, mode: 'agent-full-access' as const }
+    const configs: string[] = []
+    const run = host.run.bind(host)
+    host.run = async (params) => {
+      configs.push(params.env.CODEX_CONFIG ?? '')
+      return run(params)
+    }
+    await assert.rejects(manager.resume(a.id, { ...selection, terminal: 'stale' }), /matching/)
+    await assert.rejects(manager.resume(a.id, { ...selection, sessionId: 'wrong' }), /matching/)
+    assert.equal(configs.length, 0)
+    if (scenario === 'full') {
+      const b = await manager.resume(a.id, selection)
+      assert.equal(b.mode, selection.mode)
+      assert.equal(b.sessionId, a.sessionId)
+      assert.equal(b.state, 'live')
+      assert.deepEqual(JSON.parse(configs[0] ?? ''), {
+        approval_policy: 'never',
+        approvals_reviewer: 'user',
+        sandbox_mode: 'danger-full-access',
+      })
+    } else {
+      await assert.rejects(manager.resume(a.id, selection), scenario === 'false-full' ? /Could not verify/ : /matching/)
+      assert.equal((await manager.get(a.id)).agent.state, 'finished')
+      assert.equal(configs.length, scenario === 'false-full' ? 1 : 0)
+    }
   })
 
 test('runtime update rolls back if the new adapter cannot load', async () => {

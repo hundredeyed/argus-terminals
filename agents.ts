@@ -7,6 +7,8 @@
 // loses nothing: the agent kept running in herdr-core, and the files hold every message, answered or not.
 import { createHash, randomBytes } from 'node:crypto'
 
+import { codexEvidence, resumeConfig } from './codex-permissions.ts'
+import type { Evidence } from './codex-permissions.ts'
 import { OUT_FILTER, STAMP } from './out-filter.ts'
 import { piDnsReady } from './pi-dns.ts'
 import { recapAsk, recapLabel, recapOf } from './recaps.ts'
@@ -505,16 +507,25 @@ const MCP_SERVER = { type: 'acp', name: 'argus', serverId: 'argus' }
 const FULL_ACCESS = 'agent-full-access'
 
 class CodexModeMismatch extends AgentError {
-  constructor() {
-    super(409, 'TERMINALS_CODEX_MODE', 'Codex could not match the saved permissions to an available mode.')
+  constructor(
+    reason = 'Codex could not match the saved permissions to an available mode. No equivalent fallback verified.',
+  ) {
+    super(409, 'TERMINALS_CODEX_MODE', reason)
   }
 }
 
-// In codex-acp 2.14.0 the built-in agent always sends workspaceWrite, network off,
-// no extra roots, on-request and auto_review. In 2.16.1 both agent and workspace-write
-// inherit sandbox_workspace_write. Only the latter changes its description when this
-// happens. Require the exact built-in pair on these verified versions, failing closed
-// on other adapters, changed descriptions, grouped profiles or missing evidence.
+type CodexCheck = () => Promise<Evidence>
+
+async function checkSaved(check: CodexCheck, requireProfile = false) {
+  const evidence = await check()
+  if (evidence === 'conflict')
+    throw new CodexModeMismatch(
+      'Saved Codex permissions differ from the last turn. Resolve the conflicting policies before resuming.',
+    )
+  return evidence === 'equivalent' || (!requireProfile && evidence === 'plain')
+}
+
+// ACP metadata is an eligibility check only. Verify effective restrictions separately.
 function plainCodexOptions(options: unknown) {
   if (!Array.isArray(options)) return false
   const modes = options.filter((o): o is Json => isJson(o) && (o.id === 'mode' || o.category === 'mode'))
@@ -531,15 +542,7 @@ function plainCodexOptions(options: unknown) {
 function plainCodexModes(rows: unknown, key: 'id' | 'value') {
   if (!Array.isArray(rows) || rows.length !== 4) return false
   const ids = new Set(rows.map((row) => (isJson(row) ? row[key] : undefined)))
-  return (
-    ['read-only', 'workspace-write', 'agent', FULL_ACCESS].every((id) => ids.has(id)) &&
-    rows.some(
-      (row) =>
-        isJson(row) &&
-        row[key] === 'workspace-write' &&
-        row.description === 'Edit workspace files; ask before writing outside the workspace or accessing the network.',
-    )
-  )
+  return ['read-only', 'workspace-write', 'agent', FULL_ACCESS].every((id) => ids.has(id))
 }
 
 function plainCodexSession(result: unknown) {
@@ -583,7 +586,8 @@ class Agent {
   // Only for the local Codex opt-in. A session must not take prompts before its mode is in place.
   runtime: Release | undefined
   #canLoad = false
-  #codexVersion: string | undefined
+  #codexAdapter = false
+  #confirmedFull = false
   #plainCodex = false
   #canReopen = false
   #loadedWith: Json | undefined
@@ -801,9 +805,20 @@ class Agent {
     return !this.#closed && !!this.#attachment && this.#canLoad && this.#waiters.size === 0 && idle(this.view())
   }
 
-  plainCodex(version: string) {
+  confirmedFullAccess() {
     return (
-      this.#codexVersion === version &&
+      this.#confirmedFull &&
+      !this.#readFailed &&
+      this.state === 'live' &&
+      this.mode === FULL_ACCESS &&
+      this.modes.some((m) => m.id === FULL_ACCESS) &&
+      this.options.some((o) => isJson(o) && o.id === 'mode' && o.currentValue === FULL_ACCESS)
+    )
+  }
+
+  plainCodex() {
+    return (
+      this.#codexAdapter &&
       this.#plainCodex &&
       !this.#readFailed &&
       this.mode === 'agent' &&
@@ -811,17 +826,16 @@ class Agent {
     )
   }
 
-  canRetryCodex(adapter: Adapter, next: Release) {
+  canRetryCodex(adapter: Adapter) {
     if (
       this.kind !== 'codex' ||
       this.on !== undefined ||
       this.workspace !== undefined ||
-      next.acp !== '2.16.1' ||
-      !this.plainCodex('2.14.0') ||
+      !this.plainCodex() ||
       adapter.mode !== undefined
     )
       return false
-    for (const key of ['INITIAL_AGENT_MODE', 'CODEX_CONFIG']) {
+    for (const key of ['INITIAL_AGENT_MODE', 'CODEX_CONFIG', 'CODEX_HOME', 'CODEX_ACP_EXTERNAL_SANDBOX']) {
       if (adapter.env?.[key] !== undefined || process.env[key] !== undefined) return false
     }
     // A previous explicit choice takes precedence even if a later load defaulted to agent.
@@ -833,7 +847,7 @@ class Agent {
   }
 
   async confirmsCodexDefaults() {
-    if (this.#codexVersion !== '2.16.1') return false
+    if (!this.#codexAdapter) return false
     const result = await this.request('session/options', { cwd: this.cwd }, 15000).catch(() => undefined)
     await this.readMore()
     return (
@@ -1744,8 +1758,8 @@ class Agent {
         const capabilities = isJson(result) && isJson(result.agentCapabilities) ? result.agentCapabilities : {}
         this.#canLoad = capabilities.loadSession === true
         const info = isJson(result) && isJson(result.agentInfo) ? result.agentInfo : undefined
-        this.#codexVersion = info?.name === '@agentclientprotocol/codex-acp' ? text(info.version) : undefined
-        this.#plainCodex = false
+        this.#confirmedFull = false
+        this.#codexAdapter = info?.name === '@agentclientprotocol/codex-acp'
         const sessions = capabilities.sessionCapabilities
         this.#canReopen =
           isJson(sessions) && isJson(sessions.options) && isJson(sessions.close) && isJson(sessions.resume)
@@ -1787,7 +1801,14 @@ class Agent {
       case 'session/load': {
         if (sent.method === 'session/new' && isJson(result)) this.sessionId = text(result.sessionId)
         if (sent.method === 'session/load') this.sessionId = text(sent.params.sessionId)
-        if (this.kind === 'codex')
+        if (sent.method === 'session/load' && this.#codexAdapter && isJson(result)) {
+          this.#confirmedFull =
+            (result.sessionId === undefined || result.sessionId === sent.params.sessionId) &&
+            isJson(result.modes) &&
+            result.modes.currentModeId === FULL_ACCESS
+        }
+        // A failed load is not a new selection. Keep the last successful selection on replay.
+        if (this.kind === 'codex' && !isJson(message.error))
           this.#plainCodex =
             plainCodexSession(result) &&
             isJson(result) &&
@@ -2774,7 +2795,7 @@ export class Agents {
     const place = this.#runtimeTarget(old)
     if (!place) throw new AgentError(400, 'TERMINALS_RUNTIME_UNSUPPORTED', 'This adapter is not managed')
     const key = JSON.stringify(place)
-    if (old.terminal !== terminal || !old.canSwitch() || this.#locked.has(key))
+    if (old.terminal !== terminal || !old.canSwitch() || this.#locked.has(key) || this.#switching.has(id))
       throw new AgentError(
         409,
         'TERMINALS_RUNTIME_BUSY',
@@ -2824,8 +2845,9 @@ export class Agents {
     await old.readMore()
     if (this.#agents.get(old.id) !== old || !old.canSwitch()) throw new Error('Agent no longer idle. Nothing switched.')
     const before = old.view()
-    const probeCodex = old.canRetryCodex(adapter, next)
     this.#switching.add(old.id)
+    const probeCodex = await this.#codexCheck(old)
+    if (!old.canSwitch() || this.#agents.get(old.id) !== old) throw new Error('Agent no longer idle. Nothing switched.')
     job.phase = 'resuming'
     await this.#stopRuntime(old)
     try {
@@ -2851,11 +2873,14 @@ export class Agents {
             throw new Error('Agent busy', { cause: error })
           await this.#stopRuntime(failed)
         }
-        await this.#restoreRuntime(before, old.runtime ?? null)
-      } catch {
+        await this.#restoreRuntime(before, old.runtime ?? null, undefined, probeCodex)
+      } catch (recovery) {
+        const why = recovery instanceof CodexModeMismatch ? 'Rollback: ' + recovery.message + ' ' : ''
         throw new Error(
-          reason + 'Could not confirm recovery. Check the original session before continuing. No prompt was replayed.',
-          { cause: error },
+          reason +
+            why +
+            'Could not confirm recovery. Check the original session before continuing. No prompt was replayed.',
+          { cause: recovery },
         )
       }
       throw new Error(reason + 'Previous runtime resumed the session.', { cause: error })
@@ -2871,22 +2896,23 @@ export class Agents {
     throw new Error('Exit not confirmed. Check the session before retrying.')
   }
 
-  async #restoreRuntime(before: AgentView, release: Release | null, previousOptions?: unknown[], probeCodex = false) {
-    let resumed: AgentView
-    let retried = false
-    try {
-      resumed = await this.#resume(before.id, release, probeCodex ? 'probe' : undefined)
-    } catch (error) {
-      if (!probeCodex || !(error instanceof CodexModeMismatch)) throw error
-      const failed = this.#find(before.id)
-      if (failed.sessionId !== before.sessionId || !(await failed.confirmsCodexDefaults())) throw error
-      await this.#stopRuntime(failed)
-      retried = true
-      resumed = await this.#resume(before.id, release, 'retry')
-    }
-    if (resumed.sessionId !== before.sessionId) throw new Error('Session changed')
+  async #codexCheck(old: Agent): Promise<CodexCheck | undefined> {
+    const adapter = this.#adapters[old.kind]
+    const session = old.sessionId
+    if (!session || !adapter || !this.#runtimeTarget(old) || !old.canRetryCodex(adapter)) return
+    const home = await this.#host.home(old.on)
+    const check = () => codexEvidence(home, old.cwd, session)
+    return (await checkSaved(check)) ? check : undefined
+  }
+
+  async #restoreRuntime(
+    before: AgentView,
+    release: Release | null,
+    previousOptions?: unknown[],
+    probeCodex?: CodexCheck,
+  ) {
+    const { retried } = await this.#resumeChecked(before, release, probeCodex)
     const agent = this.#find(before.id)
-    if (retried && !agent.plainCodex('2.16.1')) throw new CodexModeMismatch()
     const detail = previousOptions && (await agent.checkClaudeCatalog(previousOptions))
     if (before.mode && before.mode !== agent.mode) await agent.setMode(before.mode)
     // A model change can reset effort, so restore effort last. Do not copy model defaults
@@ -2898,20 +2924,109 @@ export class Agents {
       if (!isJson(now)) throw new Error('Session option unavailable')
       if (now.currentValue !== option.currentValue) await agent.setOption(option.id, option.currentValue)
     }
-    if (retried) {
-      if (!agent.plainCodex('2.16.1')) throw new CodexModeMismatch()
-      return 'Session resumed with the previous Codex Auto review permissions.'
+    if (probeCodex) {
+      const current = await probeCodex()
+      if (!agent.plainCodex() || (current !== 'plain' && (retried || current !== 'equivalent'))) {
+        const error = new CodexModeMismatch()
+        agent.error = error.message
+        agent.selectingMode = true
+        await this.#stopRuntime(agent)
+        throw error
+      }
+      if (retried) return 'Session resumed with the previous Codex Auto review permissions.'
     }
     return detail
   }
 
   /** Starts a finished agent anew in a new terminal, with the same files, and loads its session. */
-  async resume(id: string): Promise<AgentView> {
+  async resume(id: string, codex?: { mode: string; sessionId: string; terminal: string }): Promise<AgentView> {
     this.#assertFree(id)
-    return this.#resume(id)
+    this.#switching.add(id)
+    try {
+      const old = this.#find(id)
+      if (old.state !== 'finished') throw new AgentError(409, 'TERMINALS_AGENT_RUNNING', 'Agent is already running')
+      await old.load()
+      const place = this.#runtimeTarget(old)
+      if (codex) {
+        const session = old.sessionId
+        if (
+          !old.localCodex ||
+          place?.kind !== 'codex' ||
+          !session ||
+          codex.mode !== FULL_ACCESS ||
+          session !== codex.sessionId ||
+          old.terminal !== codex.terminal ||
+          this.#locked.has(JSON.stringify(place))
+        )
+          throw new CodexModeMismatch(
+            'Full access requires a matching finished local Codex session and terminal. Refresh before continuing.',
+          )
+        const home = await this.#host.home(old.on)
+        const read = () => codexEvidence(home, old.cwd, session, true)
+        const active = await this.#runtimes.active(place)
+        if (!active || (await read()) === 'unknown')
+          throw new CodexModeMismatch('Cannot verify the active Codex runtime or local session.')
+        await this.#runtimes.verifyActive(place, active)
+        return await this.#resume(id, active, false, undefined, FULL_ACCESS)
+      }
+      const check = await this.#codexCheck(old)
+      const release = place && (await this.#runtimes.active(place))
+      return (await this.#resumeChecked(old.view(), release ?? null, check, true)).resumed
+    } finally {
+      this.#switching.delete(id)
+    }
   }
 
-  async #resume(id: string, requested?: Release | null, codex?: 'probe' | 'retry'): Promise<AgentView> {
+  // All four paths use the original session, including recovery after a failed switch.
+  async #resumeChecked(before: AgentView, release: Release | null, check?: CodexCheck, ordinary = false) {
+    let retried = false
+    const load = () => {
+      if (this.#find(before.id).sessionId !== before.sessionId) throw new Error('Session changed')
+      return this.#resume(before.id, release, ordinary, check, retried ? 'equivalent' : undefined)
+    }
+    if (check && !(await checkSaved(check))) throw new CodexModeMismatch()
+    try {
+      let resumed: AgentView
+      try {
+        resumed = await load()
+      } catch (error) {
+        if (!check || !(error instanceof CodexModeMismatch)) throw error
+        const failed = this.#find(before.id)
+        if (
+          failed.state !== 'starting' ||
+          failed.sessionId !== before.sessionId ||
+          !(await failed.confirmsCodexDefaults()) ||
+          !(await checkSaved(check, true))
+        )
+          throw error
+        await this.#stopRuntime(failed)
+        if (!(await checkSaved(check, true))) throw error
+        retried = true
+        resumed = await load()
+      }
+      if (resumed.sessionId !== before.sessionId) throw new Error('Session changed')
+      return { resumed, retried }
+    } catch (error) {
+      const failed = this.#find(before.id)
+      if (check) {
+        failed.error = error instanceof CodexModeMismatch ? error.message : 'Codex resume failed.'
+        if (failed.state !== 'finished') await this.#stopRuntime(failed)
+        // Do not display the rejected load's defaults as the user's selection.
+        failed.options = before.options
+        failed.mode = before.mode
+        failed.modes = before.modes
+      }
+      throw error
+    }
+  }
+
+  async #resume(
+    id: string,
+    requested: Release | null,
+    ordinary: boolean,
+    check?: CodexCheck,
+    selection?: 'equivalent' | typeof FULL_ACCESS,
+  ): Promise<AgentView> {
     const old = this.#find(id)
     if (old.state !== 'finished')
       throw new AgentError(409, 'TERMINALS_AGENT_RUNNING', `agent "${id}" is running; nothing to resume`)
@@ -2921,17 +3036,20 @@ export class Agents {
     if (session === undefined || adapter === undefined)
       throw new AgentError(409, 'TERMINALS_AGENT_NO_SESSION', `agent "${id}" has no session to load`)
     const place = this.#runtimeTarget(old)
-    const release = requested === null ? undefined : (requested ?? (place && (await this.#runtimes.active(place))))
-    const run = launch(
-      place && release ? managed(adapter, place.kind, release) : adapter,
-      old.workspace,
-      old.cwd,
-      await this.#host.home(old.on),
-    )
+    const release = requested ?? undefined
+    const retry = selection === 'equivalent'
+    const full = selection === FULL_ACCESS
+    const config = full
+      ? JSON.stringify({ sandbox_mode: 'danger-full-access', approval_policy: 'never', approvals_reviewer: 'user' })
+      : retry
+        ? resumeConfig
+        : undefined
+    const home = await this.#host.home(old.on)
+    const run = launch(place && release ? managed(adapter, place.kind, release) : adapter, old.workspace, old.cwd, home)
     const terminal = await this.#host.run({
       argv: ['/bin/sh', '-c', SCRIPT, 'argus-agent', old.dir, ...run.argv],
       cwd: run.cwd,
-      env: codex === 'retry' ? { ...run.env, INITIAL_AGENT_MODE: 'agent' } : run.env,
+      env: config ? { ...run.env, CODEX_CONFIG: config } : run.env,
       ...(old.on !== undefined && { on: old.on }),
       name: terminalName(old.name, id),
       labels: { ...labelsOf(old), ...(release && { [LABEL_RUNTIME]: tag(release) }) },
@@ -2967,13 +3085,36 @@ export class Agents {
       await this.#host.kill(terminal).catch(() => undefined)
       throw new AgentError(502, 'TERMINALS_AGENT_FAILED', `agent "${id}" could not be read: ${agent.error}`)
     }
-    await this.#begin(agent, session, agent.systemPrompt(), codex === 'probe')
+    if (check) agent.selectingMode = true
+    await this.#begin(agent, session, agent.systemPrompt(), !!check && !retry)
+    if (full) {
+      // Never publish the session as usable on an ACP label alone.
+      const evidence = await codexEvidence(home, old.cwd, session, true)
+      if (evidence !== 'full' || agent.sessionId !== session || !agent.confirmedFullAccess()) {
+        const error = new CodexModeMismatch(
+          'Could not verify the requested Codex Full Access mode. No prompt was sent.',
+        )
+        agent.error = error.message
+        await this.#stopRuntime(agent)
+        throw error
+      }
+    }
+    if (check) {
+      const evidence = await check()
+      if (
+        !agent.plainCodex() ||
+        agent.state !== 'live' ||
+        (evidence !== 'plain' && (retry || evidence !== 'equivalent'))
+      )
+        throw new CodexModeMismatch()
+      if (!agent.localCodex) agent.modeReady()
+    }
     if (agent.localCodex) {
       // Loading a conversation in a fresh adapter resets its mode. Never apply the new-session
       // default here, or an older restricted session would gain access on resume.
       // A switch and its rollback use the original snapshot, never the mode of a failed attempt.
       if (
-        requested === undefined &&
+        ordinary &&
         old.mode !== undefined &&
         old.mode !== agent.mode &&
         (old.mode !== FULL_ACCESS || agent.mode === 'agent')
