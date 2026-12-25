@@ -1,6 +1,6 @@
 {
   "name": "argus-terminals",
-  "version": "0.2.33",
+  "version": "0.2.34",
   "private": true,
   "description": "Terminals that stay alive, from herdr-core: every hc method over HTTP, a terminal's screen and the terminals' changes over WebSockets, and the same for other modules.",
   "repository": {
@@ -16,11 +16,12 @@
     "verify": "npm run fmt -- --check && npm run lint && npm run check"
   },
   "dependencies": {
-    "ajv": "^8.20.0"
+    "ajv": "^8.20.0",
+    "gpt-tokenizer": "3.4.0"
   },
   "argus": {
     "name": "terminals",
     "core": "^0.2.1",
-    "updated": "2026-12-23"
+    "updated": "2026-12-25"
   }
 }

@@ -328,6 +328,36 @@ The server then dispatches one prompt per turn, oldest first, with the original 
 `agent.events` or read `agent.list` again. A repeated request or a different queue head returns 409
 `TERMINALS_QUEUE_CHANGED` without interrupting the next turn. Do not retry with a different token automatically.
 
+Managed Pi with pi-acp 0.5.0 reports `busy: true` and `doing: "compacting context"` while Pi summarizes history.
+An adapter timeout during observed compaction does not release the queue. Manual compaction ends on the Pi
+result. For automatic compaction the server also waits for the original turn to settle and its output to flush.
+Only status events cross the progress channel. No timeout settings change and no prompt is retried.
+
+#### Bounded Pi checkpoints for one agent
+
+Set `modules.terminals.settings.localPiSummaryAgent` to an existing local Pi agent ID. The default is empty.
+After a server restart, stop and resume the idle agent once. Its managed launcher adds a Pi CLI extension for
+the RPC child only and the extension checks the Pi session ID. Other IDs, remote machines, workspaces and
+unmanaged commands are excluded. The `_argus/pi` notification with `event: "summary_ready"` confirms loading
+on the monitored adapter. To disable, clear the setting and repeat the same restart and resume.
+
+On automatic or manual compaction, the extension uses the current model without tools. Its input includes the
+previous checkpoint, messages selected by Pi, and the beginning of a split turn. Pi retains the recent tail
+and full session file. Existing structured open actions and constraints carry forward unless a replacement
+cites a new source. Original evidence remains authoritative. Never treat a summary as permission to act.
+
+The target is 10,000 tokens. The stored summary is limited to 12,000 using o200k_base, excluding the retained
+tail and metadata. Provider token counts can differ. The model has a separate 16,000-token output budget for
+structured data. Optional completed work and decisions are selected as whole records. An incomplete response,
+invalid reference, or oversized mandatory set cancels compaction and leaves the previous checkpoint intact.
+Review the session before retrying. This check cannot prove semantic completeness, especially when first
+converting free-form history. The integration uses Pi's public `session_before_compact` hook (tested on 1.11.0).
+
+An empty Pi answer or a failed prompt sets `agent.error` and produces a turn with `stopReason: "error"` and
+an `error` description. If prompts remain in `held`, the queue pauses. Inspect the history first, since an
+action may already have run. Use `agent.advance` with the current head token to send that item once, or
+`agent.cancel` to discard the queue. A new prompt cannot bypass paused items (409 `TERMINALS_QUEUE_PAUSED`).
+
 Before a new turn on local Pi with an `openai-codex/` model, the server waits up to 90 seconds for the system
 resolver to find `chatgpt.com`. This includes the first prompt and each held prompt when its turn comes. During
 the wait the agent is busy and `doing` says `waiting for DNS`. Only the lookup repeats, every two seconds after a

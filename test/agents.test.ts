@@ -22,7 +22,7 @@ import type { AgentError, AgentEvent, AgentHost, Entry, TerminalFacts } from '..
 import { codexEvidence, resumeConfig } from '../codex-permissions.ts'
 import { OUT_FILTER } from '../out-filter.ts'
 import type { Exchange, RecapMaker } from '../recaps.ts'
-import { runtimeAction, Runtimes, tag } from '../runtimes.ts'
+import { managed, runtimeAction, Runtimes, tag } from '../runtimes.ts'
 import type { Attachment } from '../streams.ts'
 import type { TopicAsk, TopicMaker } from '../topics.ts'
 import { fixtureId, rollout } from './codex-rollout.ts'
@@ -2554,4 +2554,129 @@ test('runtime restart checks the active pair on the selected VM and never falls 
   assert.ok(failed?.problem && !failed.action && !failed.available)
   await rejected()
   assert.ok(calls.every((c) => c[0] === 'work' && c.slice(1, 5).join(' ') === 'hvm exec box --'))
+})
+
+test('Pi keeps the original turn and queue through an early end_turn and flushes late output before dispatch', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'pi', cwd: root })
+  await manager.prompt(id, 'pi-test auto')
+  await until(async () => (await manager.get(id)).agent.doing === 'compacting context', 'automatic compaction')
+  const queued = await manager.prompt(id, 'next')
+  assert.equal(queued.held.length, 1)
+  await until(async () => (await entriesOf(manager, id)).filter((e) => e.kind === 'turn').length === 2, 'both turns')
+  const entries = await entriesOf(manager, id)
+  assert.deepEqual(
+    entries.map((e) => e.kind),
+    ['user', 'agent', 'turn', 'user', 'agent', 'turn'],
+  )
+  assert.deepEqual(entries[1], { kind: 'agent', text: 'after compaction' })
+  assert.deepEqual(entries[2], { kind: 'turn', stopReason: 'end_turn' })
+  assert.equal((await manager.get(id)).agent.error, undefined)
+  manager.close()
+  const recovered = agents()
+  await recovered.recover()
+  assert.deepEqual(await entriesOf(recovered, id), entries)
+})
+
+test('Pi manual compaction stays busy past RPC timeout, even across a server restart', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id, sessionId } = await manager.start({ kind: 'pi', cwd: root })
+  await manager.prompt(id, 'pi-test manual')
+  await until(async () => (await manager.get(id)).agent.doing === 'compacting context', 'manual compaction')
+  manager.close()
+  const recovered = agents()
+  await recovered.recover()
+  const { agent } = await recovered.get(id)
+  assert.equal(agent.busy, true)
+  assert.equal(agent.doing, 'compacting context')
+  assert.equal(agent.sessionId, sessionId)
+  await until(async () => (await lastTurn(recovered, id)) === 'end_turn', 'late manual success')
+  assert.equal((await entriesOf(recovered, id)).length, 2)
+  assert.equal((await recovered.get(id)).agent.busy, false)
+  for (const text of ['pi-test manual failed', 'pi-test auto exit', 'pi-test timeout']) {
+    await recovered.prompt(id, text)
+    await until(async () => (await lastTurn(recovered, id)) === 'error', 'Pi failure')
+    assert.match((await recovered.get(id)).agent.error ?? '', /Pi/)
+  }
+})
+
+test('An empty Pi turn is an error and pauses held prompts until an explicit advance', async () => {
+  const { root, agents } = setup()
+  const manager = agents()
+  const { id } = await manager.start({ kind: 'pi', cwd: root })
+  await manager.prompt(id, 'pi-test empty')
+  const token = (await manager.prompt(id, 'next')).held[0]?.advanceToken
+  assert.ok(token)
+  await until(async () => (await lastTurn(manager, id)) === 'error', 'empty turn')
+  const { agent, entries } = await manager.get(id)
+  assert.match(agent.error ?? '', /no output/)
+  assert.equal(agent.busy, false)
+  assert.equal(agent.held.length, 1)
+  assert.equal(entries.length, 2)
+  await assert.rejects(manager.prompt(id, 'bypass'), { code: 'TERMINALS_QUEUE_PAUSED' })
+  manager.advance(id, token)
+  assert.throws(
+    () => {
+      manager.advance(id, token)
+    },
+    { code: 'TERMINALS_QUEUE_CHANGED' },
+  )
+  await until(async () => (await lastTurn(manager, id)) === 'end_turn', 'released')
+  assert.equal((await manager.get(id)).agent.error, undefined)
+  assert.deepEqual(
+    (await entriesOf(manager, id)).filter((e) => e.kind === 'user').map((e) => e.text),
+    ['pi-test empty', 'next'],
+  )
+  const plain = await manager.start({ kind: 'plain', cwd: root })
+  await manager.prompt(plain.id, 'pi-test empty')
+  await until(async () => (await lastTurn(manager, plain.id)) === 'end_turn', 'other adapter')
+})
+
+test('managed pi-acp sees only fixed progress events alongside the original RPC stream', () => {
+  const { root } = setup()
+  const bin = path.join(root, '.local/share/argus/runtimes/pi/1.11.0-0.5.0/node_modules/.bin')
+  fs.mkdirSync(bin, { recursive: true })
+  fs.writeFileSync(
+    path.join(bin, 'pi'),
+    `#!/bin/sh
+read -r request
+echo '{"type":"compaction_start","reason":"threshold"}'
+echo '{"type":"compaction_end","result":{"summary":"private"}}'
+echo '{"type":"agent_settled","aborted":false}'
+echo '{"id":"123","type":"response","command":"prompt","success":false,"error":"private"}'
+`,
+    { mode: 0o700 },
+  )
+  fs.writeFileSync(
+    path.join(bin, 'pi-acp'),
+    `
+const pi = require('node:child_process').spawn('pi',['--mode','rpc'])
+let received = ''
+pi.stdout.on('data', chunk => { received += chunk })
+pi.on('spawn', () => setImmediate(() => pi.stdin.end('go\\n')))
+pi.on('close', () => { if (!received.includes('private')) process.exitCode = 1 })
+`,
+  )
+  const adapter = { argv: ['pi-acp'] }
+  const [sh, ...args] = managed(adapter, 'pi', { client: '1.11.0', acp: '0.5.0' }).argv
+  assert.ok(sh)
+  const result = spawnSync(sh, args, {
+    env: { HOME: root, PATH: process.env.PATH },
+    encoding: 'utf8',
+    timeout: WAIT_MS,
+  })
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(
+    result.stdout
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as unknown),
+    ['auto', 'completed', 'settled', 'rejected', 'exited'].map((event) => ({
+      jsonrpc: '2.0',
+      method: '_argus/pi',
+      params: { event },
+    })),
+  )
 })

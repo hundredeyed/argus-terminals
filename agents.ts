@@ -348,7 +348,7 @@ export type Entry = { at?: string } & (
       input?: unknown
     }
   // own: a turn the agent began by itself, with no prompt (see #stateChanged).
-  | { kind: 'turn'; stopReason: string; own?: true }
+  | { kind: 'turn'; stopReason: string; own?: true; error?: string }
 )
 
 /** A prompt that waits for the turn that is on to end: its words, and how many pictures and files go with it. */
@@ -670,6 +670,11 @@ class Agent {
   // restart of the server forgets them.
   #held: { blocks: Json[]; view: HeldPrompt }[] = []
   #dns: AbortController | undefined
+  // The adapter can finish its RPC before Pi finishes preparing the very same prompt.
+  #compacting: 'auto' | 'manual' | undefined
+  #deferredPi: 'auto' | 'manual' | undefined
+  #piSettled: 'cancelled' | 'end_turn' | undefined
+  #piError: string | undefined
   #placed = 0
   #turns = 0
   // A turn the agent began by itself is on (see #stateChanged).
@@ -744,8 +749,9 @@ class Agent {
     if (asked !== undefined) return { reason: 'permission', key: `permission:${asked}` }
     const [question] = this.questions.keys()
     if (question !== undefined) return { reason: 'question', key: `question:${question}` }
-    if (this.error !== undefined)
-      return { reason: 'error', key: `error:${createHash('sha1').update(this.error).digest('hex').slice(0, 12)}` }
+    const error = this.error ?? this.#piError
+    if (error !== undefined)
+      return { reason: 'error', key: `error:${createHash('sha1').update(error).digest('hex').slice(0, 12)}` }
     if (!this.busy && this.state !== 'starting' && this.seen !== undefined && this.entries.length > this.seen)
       return { reason: 'unread', key: `unread:${String(this.entries.length)}` }
     return undefined
@@ -860,6 +866,7 @@ class Agent {
   }
 
   view(): AgentView {
+    const error = this.error ?? this.#piError
     return {
       id: this.id,
       name: this.name,
@@ -892,7 +899,7 @@ class Agent {
       entries: this.entries.length,
       ...(this.seen !== undefined && { seen: this.seen }),
       ...this.#waiting(),
-      ...(this.error !== undefined && { error: this.error }),
+      ...(error !== undefined && { error }),
       updated: this.updated,
     }
   }
@@ -949,6 +956,7 @@ class Agent {
   #doing(): string | null {
     if (!this.busy) return null
     if (this.#dns) return 'waiting for DNS'
+    if (this.#compacting) return 'compacting context'
     let last: Entry | undefined
     for (let at = this.entries.length - 1, seen = 0; at >= 0 && seen < DOING_ENTRIES; at--, seen++) {
       const entry = this.entries[at]
@@ -1327,6 +1335,12 @@ class Agent {
       throw new AgentError(400, 'TERMINALS_AGENT_NO_IMAGES', `agent "${this.id}" takes no images`)
     if (files.length > 0 && !this.files)
       throw new AgentError(400, 'TERMINALS_AGENT_NO_FILES', `agent "${this.id}" takes no files`)
+    if (!this.busy && this.#piError && this.#held.length > 0)
+      throw new AgentError(
+        409,
+        'TERMINALS_QUEUE_PAUSED',
+        'Pi queue paused. Review the last turn, then advance or cancel the queue.',
+      )
     if (this.busy && !this.steering && this.#held.length >= HELD_MAX)
       throw new AgentError(
         409,
@@ -1391,6 +1405,7 @@ class Agent {
 
   // A prompt of its own turn.
   async #send(sessionId: string, blocks: Json[], signal?: AbortSignal): Promise<void> {
+    this.#piError = undefined
     if (this.error === DNS_ERROR) this.error = undefined
     if (this.#needsDns()) {
       this.#dns = new AbortController()
@@ -1459,6 +1474,10 @@ class Agent {
   // Compare and claim the exact head synchronously. A late click cannot cancel its successor.
   advance(token: string): void {
     const head = this.#held[0]
+    if (!this.busy && this.#piError && head?.view.advanceToken === token) {
+      this.#next()
+      return
+    }
     if (!this.busy || !this.sessionId || !head || head.view.advanceToken !== token || head.view.advancing)
       throw new AgentError(409, 'TERMINALS_QUEUE_CHANGED', 'Queue changed or already advancing. Refresh the agent.')
     head.view = { ...head.view, advancing: true }
@@ -1603,6 +1622,7 @@ class Agent {
     const prompt = this.#prompts[this.#placed]
     if (prompt === undefined) return
     if (!sure && this.#replaying && this.#sentLater(prompt)) return
+    this.#piError = undefined
     this.#placed += 1
     // A turn of the agent's own that was on is this prompt's from here.
     this.#own = false
@@ -1643,6 +1663,8 @@ class Agent {
     const method = text(message.method)
     if (id !== undefined && method === undefined) this.#response(id, message)
     else if (id !== undefined && method !== undefined) this.#asked(id, method, message.params)
+    else if (method === '_argus/pi' && this.kind === 'pi' && isJson(message.params))
+      this.#piProgress(message.params.event)
     else if (method === 'session/update' && isJson(message.params)) {
       if (this.#skipUntil === undefined && isJson(message.params.update)) {
         this.#update(message.params.update)
@@ -1748,6 +1770,10 @@ class Agent {
     switch (sent.method) {
       case 'initialize': {
         // Another run: what the run before asked and was never answered, nobody waits for any more.
+        this.#compacting = undefined
+        this.#deferredPi = undefined
+        this.#piSettled = undefined
+        this.#piError = undefined
         this.#runs += 1
         this.pending.clear()
         this.questions.clear()
@@ -1847,17 +1873,73 @@ class Agent {
       }
       case 'session/prompt': {
         this.#place(true)
-        this.#turns += 1
-        this.busy = this.#prompts.length > this.#turns
         const stopReason = isJson(result) ? (text(result.stopReason) ?? 'end_turn') : 'error'
-        this.#push({ kind: 'turn', stopReason })
-        this.#next()
-        this.#changed()
+        const error = isJson(message.error) ? message.error : {}
+        const details = isJson(error.data) ? text(error.data.details) : undefined
+        const timeout = /^pi compact timed out after [0-9]+ms$/.test(details ?? text(error.message) ?? '')
+        if ((this.#compacting === 'manual' && timeout) || (this.#compacting === 'auto' && stopReason === 'end_turn')) {
+          // Pi still owns this request. Do not retry it or release the next prompt.
+          this.#deferredPi = this.#compacting
+          return
+        }
+        this.#endPrompt(stopReason, timeout ? 'Pi compaction timed out. It may still be running.' : undefined)
         break
       }
       default:
         break
     }
+  }
+
+  #piProgress(event: unknown): void {
+    if (event === 'summary_ready') return
+    this.#place()
+    if (this.#placed <= this.#turns) return
+    if (event === 'summary_rejected') {
+      this.#piError =
+        'Pi could not validate the new summary. The previous checkpoint is intact. Review the turn before continuing.'
+      this.#changed()
+      return
+    }
+    if (event === 'manual' || event === 'auto') {
+      this.#compacting = event
+      this.#changed()
+    } else if (event === 'completed' || event === 'failed' || event === 'cancelled') {
+      this.#compacting = undefined
+      if (event === 'completed') this.usage = undefined
+      if (this.#deferredPi === 'manual') {
+        if (event === 'completed') this.#endPrompt('end_turn', undefined, true)
+        else if (event === 'cancelled') this.#endPrompt('cancelled')
+        else this.#endPrompt('error', 'Pi compaction did not complete.')
+      } else this.#changed()
+    } else if (this.#deferredPi && (event === 'rejected' || event === 'exited')) {
+      this.#endPrompt('error', 'Pi could not complete the pending turn. Check its history before retrying.')
+    } else if (this.#deferredPi === 'auto' && (event === 'settled' || event === 'aborted')) {
+      // pi-acp flushes the last chunks and usage before publishing running:false.
+      this.#piSettled = event === 'aborted' ? 'cancelled' : 'end_turn'
+    }
+  }
+
+  #endPrompt(reason: string, failure?: string, compacted = false): void {
+    this.#compacting = undefined
+    this.#deferredPi = undefined
+    this.#piSettled = undefined
+    this.#turns += 1
+    this.busy = this.#prompts.length > this.#turns
+    if (this.kind === 'pi' && !this.#piError) {
+      if (failure) this.#piError = failure
+      else if (reason === 'error') this.#piError = 'Pi rejected the request. Check the session before retrying.'
+      else if (!compacted && reason === 'end_turn' && this.entries.at(-1)?.kind === 'user')
+        this.#piError = 'Pi returned no output. It may still be busy. Check the session before retrying.'
+    }
+    if (this.#piError) {
+      this.#push({ kind: 'turn', stopReason: 'error', error: this.#piError })
+      const head = this.#held[0]
+      if (head) delete head.view.advancing
+    } else {
+      this.#push({ kind: 'turn', stopReason: reason })
+      this.#next()
+    }
+    this.#changed()
   }
 
   // The agent took a request back (ACP $/cancel_request), as it does with a question whose tool call was aborted: it
@@ -2058,10 +2140,13 @@ class Agent {
         this.usage = Object.fromEntries(Object.entries(update).filter(([key]) => key !== 'sessionUpdate'))
         this.#changed()
         break
-      case 'session_info_update':
+      case 'session_info_update': {
+        const pi = metaOf(update).piAcp
+        if (this.#piSettled && isJson(pi) && pi.running === false) this.#endPrompt(this.#piSettled)
         if (text(update.title) !== undefined) this.title = text(update.title)
         this.#changed()
         break
+      }
       case 'config_option_update':
         if (Array.isArray(update.configOptions)) this.#configOptions(update.configOptions)
         this.#changed()
@@ -2315,6 +2400,7 @@ export class Agents {
   readonly #switching = new Set<string>()
   readonly #jobs = new Map<string, { phase: string; detail: string }>()
   readonly #localCodexFullAccess: boolean
+  readonly #localPiSummaryAgent: string
   readonly #log: Logger
   readonly #agents = new Map<string, Agent>()
   readonly #listeners = new Set<(event: AgentEvent) => void>()
@@ -2339,8 +2425,10 @@ export class Agents {
     recapEvery = 10,
     localCodexFullAccess = false,
     runtimes = new Runtimes(host),
+    localPiSummaryAgent = '',
   ) {
     this.#runtimes = runtimes
+    this.#localPiSummaryAgent = localPiSummaryAgent
     this.#localCodexFullAccess = localCodexFullAccess
     this.#host = host
     this.#adapters = adapters
@@ -3045,7 +3133,14 @@ export class Agents {
         ? resumeConfig
         : undefined
     const home = await this.#host.home(old.on)
-    const run = launch(place && release ? managed(adapter, place.kind, release) : adapter, old.workspace, old.cwd, home)
+    const summarySession =
+      id === this.#localPiSummaryAgent && !old.on && !old.workspace && old.kind === 'pi' ? session : undefined
+    const run = launch(
+      place && release ? managed(adapter, place.kind, release, summarySession) : adapter,
+      old.workspace,
+      old.cwd,
+      home,
+    )
     const terminal = await this.#host.run({
       argv: ['/bin/sh', '-c', SCRIPT, 'argus-agent', old.dir, ...run.argv],
       cwd: run.cwd,

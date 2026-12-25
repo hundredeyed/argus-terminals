@@ -195,6 +195,49 @@ async function prompt(id: unknown, sessionId: string, text: string): Promise<voi
   own = undefined
   working = { id, sessionId }
   turn = id
+  if (text.startsWith('pi-test ')) {
+    const progress = (event: string) => {
+      send({ method: '_argus/pi', params: { event } })
+    }
+    const idle = () => {
+      update(sessionId, { sessionUpdate: 'session_info_update', _meta: { piAcp: { running: false } } })
+    }
+    const end = () => {
+      send({ id, result: { stopReason: 'end_turn' } })
+    }
+    const timeout = () => {
+      send({
+        id,
+        error: { code: -32603, message: 'Internal error', data: { details: 'pi compact timed out after 120000ms' } },
+      })
+    }
+    if (text === 'pi-test empty') {
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      end()
+      return
+    }
+    if (text === 'pi-test timeout') {
+      timeout()
+      return
+    }
+    const manual = text.includes('manual')
+    progress(manual ? 'manual' : 'auto')
+    idle()
+    if (manual) timeout()
+    else end()
+    await new Promise((resolve) => setTimeout(resolve, 420))
+    if (text.includes('exit')) {
+      progress('exited')
+      return
+    }
+    progress(text.includes('failed') ? 'failed' : 'completed')
+    if (!manual) {
+      progress('settled')
+      chunk(sessionId, 'after compaction')
+      idle()
+    }
+    return
+  }
   if (text.includes('die')) process.exit(1)
   if (text.includes('question')) {
     if (!forms) {

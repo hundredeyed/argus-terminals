@@ -54,6 +54,12 @@ export const settings = Type.Object(
       default: 1000,
       description: 'How long to wait between tries to reach herdr-core while it is not there.',
     }),
+    localPiSummaryAgent: Type.String({
+      default: '',
+      pattern: '^(a[0-9a-f]{8})?$',
+      description:
+        'Use bounded summaries on resume for this one managed local Pi agent ID. Empty disables it. Excludes remote machines and workspaces.',
+    }),
     localCodexFullAccess: Type.Boolean({
       default: false,
       description:
@@ -423,6 +429,8 @@ const terminals: ArgusModule<TerminalsApi, TerminalsSettings> = async (app, conf
       ),
     config.recapEvery,
     process.platform === 'darwin' && config.localCodexFullAccess,
+    undefined,
+    config.localPiSummaryAgent,
   )
   app.addHook('onClose', async () => {
     agents.close()

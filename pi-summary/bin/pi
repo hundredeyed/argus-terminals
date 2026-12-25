@@ -1,0 +1,11 @@
+#!/bin/sh
+# Only pi-acp's RPC child gets the extension. Restore the original managed PATH before launching Pi.
+set -eu
+PATH=${ARGUS_ORIGINAL_PI_PATH:?}
+extension=${ARGUS_PI_EXTENSION:?}
+unset ARGUS_ORIGINAL_PI_PATH ARGUS_PI_EXTENSION
+if [ "${1-}" = --mode ] && [ "${2-}" = rpc ]; then
+  exec pi "$@" --extension "$extension"
+fi
+unset ARGUS_PI_SUMMARY_SESSION
+exec pi "$@"

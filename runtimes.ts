@@ -1,5 +1,6 @@
 import type { Adapter, AgentHost, AgentView } from './agents.ts'
 import { isObject } from './hc.ts'
+import { piProgress } from './pi-progress.ts'
 import { WORKER } from './runtime-worker.ts'
 
 const packages = {
@@ -48,14 +49,35 @@ export function target(
 }
 
 // The paths belong to the machine or guest running the agent, never the Argus host.
-export function managed(adapter: Adapter, kind: RuntimeKind, release: Release): Adapter {
+export function managed(adapter: Adapter, kind: RuntimeKind, release: Release, summarySession?: string): Adapter {
+  const observe = kind === 'pi' && release.acp === '0.5.0'
+  const scoped = kind === 'pi' && summarySession !== undefined
   const script = [
     'bin="$HOME/.local/share/argus/runtimes/$1/$2/node_modules/.bin"',
     'export PATH="$bin:$PATH"',
     'case "$1" in claude) export CLAUDE_CODE_EXECUTABLE="$bin/claude" DISABLE_AUTOUPDATER=1 ;; codex) export CODEX_PATH="$bin/codex" ;; esac',
-    'exec "$bin/$3"',
+    ...(scoped
+      ? [
+          'export ARGUS_ORIGINAL_PI_PATH="$PATH" ARGUS_PI_EXTENSION="$5/extension.ts" ARGUS_PI_SUMMARY_SESSION="$6"',
+          'export PATH="$5/bin:$PATH"',
+        ]
+      : []),
+    observe ? 'exec node --import "$4" "$bin/$3"' : 'exec "$bin/$3"',
   ].join('\n')
-  return { ...adapter, argv: ['/bin/sh', '-c', script, 'argus-runtime', kind, tag(release), program(kind)] }
+  return {
+    ...adapter,
+    argv: [
+      '/bin/sh',
+      '-c',
+      script,
+      'argus-runtime',
+      kind,
+      tag(release),
+      program(kind),
+      ...(observe || scoped ? [observe ? piProgress : ''] : []),
+      ...(scoped ? [import.meta.dirname + '/pi-summary', summarySession] : []),
+    ],
+  }
 }
 
 function before(left: string, right: string) {
